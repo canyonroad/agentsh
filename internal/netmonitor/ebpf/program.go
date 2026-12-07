@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"net"
 	"runtime"
 	"sync"
 
@@ -149,4 +150,20 @@ type AllowCIDR struct {
 	PrefixLen uint32
 	Dport     uint16 // 0 means any port
 	Addr      [16]byte
+}
+
+// CIDRPrefixLen returns the LPM prefix length of ipnet measured in bits of the
+// address that is actually stored: 4 bytes for Family 2, 16 for Family 10.
+// net.IPMask.Size counts bits of the parsed family, so an IPv4-mapped prefix
+// such as ::ffff:10.0.0.0/120 must drop its 96-bit mapping prefix (-> /24).
+// Unconverted it exceeds the IPv4 LPM key width, and the kernel rejects the
+// whole entry with EINVAL, disabling enforcement for the command.
+func CIDRPrefixLen(ipnet *net.IPNet) uint32 {
+	ones, bits := ipnet.Mask.Size()
+	if bits == 128 && ipnet.IP.To4() != nil {
+		if ones -= 96; ones < 0 {
+			ones = 0
+		}
+	}
+	return uint32(ones)
 }

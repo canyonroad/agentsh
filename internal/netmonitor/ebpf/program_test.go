@@ -2,6 +2,7 @@ package ebpf
 
 import (
 	"bytes"
+	"net"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -32,4 +33,36 @@ func TestLoadConnectProgram_MapOverrides(t *testing.T) {
 	check("lpm4_deny", 8)
 	check("lpm6_deny", 8)
 	check("default_deny", 12)
+}
+
+func TestCIDRPrefixLen(t *testing.T) {
+	tests := []struct {
+		cidr string
+		want uint32
+	}{
+		{"10.0.0.0/8", 8},
+		{"127.0.0.1/32", 32},
+		{"0.0.0.0/0", 0},
+		{"::ffff:10.0.0.0/120", 24}, // IPv4-mapped: 120 - 96
+		{"::ffff:127.0.0.1/128", 32},
+		{"::ffff:0:0/96", 0},
+		{"2001:db8::/32", 32},
+		{"::/0", 0},
+	}
+	for _, tt := range tests {
+		_, ipnet, err := net.ParseCIDR(tt.cidr)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tt.cidr, err)
+		}
+		if got := CIDRPrefixLen(ipnet); got != tt.want {
+			t.Errorf("CIDRPrefixLen(%s) = %d, want %d", tt.cidr, got, tt.want)
+		}
+	}
+
+	// A hand-built, unmasked mapped prefix wider than the mapping range must
+	// clamp to 0 rather than underflow.
+	mapped := &net.IPNet{IP: net.ParseIP("::ffff:0:0"), Mask: net.CIDRMask(80, 128)}
+	if got := CIDRPrefixLen(mapped); got != 0 {
+		t.Errorf("CIDRPrefixLen(::ffff:0:0/80) = %d, want 0", got)
+	}
 }

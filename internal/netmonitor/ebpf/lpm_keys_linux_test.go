@@ -13,9 +13,9 @@ import (
 )
 
 func TestLPMKeyMarshalSizesMatchEmbeddedMaps(t *testing.T) {
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(bpfObjBytes))
-	if err != nil {
-		t.Fatalf("load embedded BPF collection spec: %v", err)
+	objects := map[string][]byte{
+		"connect_bpfel.o":       bpfObjBytes,
+		"connect_bpfel_arm64.o": bpfObjBytesArm64,
 	}
 
 	tests := []struct {
@@ -28,35 +28,46 @@ func TestLPMKeyMarshalSizesMatchEmbeddedMaps(t *testing.T) {
 		{mapName: "lpm4_deny", key: lpm4Key{}, wantKeySize: 24},
 		{mapName: "lpm6_deny", key: lpm6Key{}, wantKeySize: 40},
 	}
-	for _, tt := range tests {
-		t.Run(tt.mapName, func(t *testing.T) {
-			mapSpec, ok := spec.Maps[tt.mapName]
-			if !ok {
-				t.Fatalf("embedded BPF map %q is missing", tt.mapName)
-			}
-			if got := int(mapSpec.KeySize); got != tt.wantKeySize {
-				t.Fatalf(
-					"embedded map key_size = %d, want %d",
-					got,
-					tt.wantKeySize,
-				)
-			}
-			if got, want := binary.Size(tt.key), int(mapSpec.KeySize); got != want {
-				t.Fatalf(
-					"binary.Size(%T) = %d, embedded map key_size = %d",
-					tt.key,
-					got,
-					want,
-				)
-			}
-			keyStruct, ok := btf.UnderlyingType(mapSpec.Key).(*btf.Struct)
-			if !ok {
-				t.Fatalf("embedded map key type = %T, want *btf.Struct", mapSpec.Key)
-			}
-			assertBTFMemberOffset(t, keyStruct, "dport", 16)
-			assertBTFMemberOffset(t, keyStruct, "addr", 18)
-		})
+	for objName, obj := range objects {
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+		if err != nil {
+			t.Fatalf("load embedded BPF collection spec from %s: %v", objName, err)
+		}
+		for _, tt := range tests {
+			t.Run(objName+"/"+tt.mapName, func(t *testing.T) {
+				assertLPMKeyMatchesMap(t, spec, tt.mapName, tt.key, tt.wantKeySize)
+			})
+		}
 	}
+}
+
+func assertLPMKeyMatchesMap(t *testing.T, spec *ebpf.CollectionSpec, mapName string, key any, wantKeySize int) {
+	t.Helper()
+	mapSpec, ok := spec.Maps[mapName]
+	if !ok {
+		t.Fatalf("embedded BPF map %q is missing", mapName)
+	}
+	if got := int(mapSpec.KeySize); got != wantKeySize {
+		t.Fatalf(
+			"embedded map key_size = %d, want %d",
+			got,
+			wantKeySize,
+		)
+	}
+	if got, want := binary.Size(key), int(mapSpec.KeySize); got != want {
+		t.Fatalf(
+			"binary.Size(%T) = %d, embedded map key_size = %d",
+			key,
+			got,
+			want,
+		)
+	}
+	keyStruct, ok := btf.UnderlyingType(mapSpec.Key).(*btf.Struct)
+	if !ok {
+		t.Fatalf("embedded map key type = %T, want *btf.Struct", mapSpec.Key)
+	}
+	assertBTFMemberOffset(t, keyStruct, "dport", 16)
+	assertBTFMemberOffset(t, keyStruct, "addr", 18)
 }
 
 func assertBTFMemberOffset(t *testing.T, keyStruct *btf.Struct, name string, want uint32) {
