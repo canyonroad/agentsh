@@ -29,11 +29,12 @@ func isFileSyscall(nr int32) bool {
 	switch nr {
 	case unix.SYS_OPENAT, unix.SYS_OPENAT2,
 		unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMODAT, unix.SYS_FCHOWNAT,
+		unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
 		unix.SYS_READLINKAT, unix.SYS_MKNODAT,
-		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE:
+		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return true
 	default:
 		return isLegacyFileSyscall(nr)
@@ -165,8 +166,8 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 			Mode:    uint32(args.Arg2),
 		}
 
-	case unix.SYS_RENAMEAT2:
-		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
+		// renameat(2)(olddirfd, oldpath, newdirfd, newpath[, flags])
 		return FileArgs{
 			Dirfd:         int32(args.Arg0),
 			PathPtr:       args.Arg1,
@@ -222,13 +223,17 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1}
 	case unix.SYS_MKNODAT:
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Mode: uint32(args.Arg2)}
+	case unix.SYS_UTIMENSAT:
+		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Flags: uint32(args.Arg3)}
+	case unix.SYS_SETXATTR:
+		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
 
 	case unix.SYS_TRUNCATE:
 		// truncate(path, length) — no dirfd, follows symlinks.
 		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
 
-	case unix.SYS_FTRUNCATE:
-		// ftruncate(fd, length) — the fd carries the path.
+	case unix.SYS_FTRUNCATE, unix.SYS_FCHMOD, unix.SYS_FCHOWN:
+		// These syscalls operate on the file named by fd.
 		return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0)}
 
 	default:
@@ -332,15 +337,15 @@ func syscallToOperation(nr int32, flags uint32) string {
 
 	case unix.SYS_MKDIRAT:
 		return "mkdir"
-	case unix.SYS_RENAMEAT2:
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		return "rename"
 	case unix.SYS_LINKAT:
 		return "link"
 	case unix.SYS_SYMLINKAT:
 		return "symlink"
-	case unix.SYS_FCHMODAT:
+	case unix.SYS_FCHMOD, unix.SYS_FCHMODAT:
 		return "chmod"
-	case unix.SYS_FCHOWNAT:
+	case unix.SYS_FCHOWN, unix.SYS_FCHOWNAT:
 		return "chown"
 	case unix.SYS_STATX, unix.SYS_NEWFSTATAT:
 		return "stat"
@@ -350,7 +355,7 @@ func syscallToOperation(nr int32, flags uint32) string {
 		return "readlink"
 	case unix.SYS_MKNODAT:
 		return "mknod"
-	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE:
+	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return "write"
 	default:
 		return legacySyscallToOperation(nr, flags)
@@ -368,14 +373,20 @@ func fileSyscallName(nr int32) string {
 		return "unlinkat"
 	case unix.SYS_MKDIRAT:
 		return "mkdirat"
+	case unix.SYS_RENAMEAT:
+		return "renameat"
 	case unix.SYS_RENAMEAT2:
 		return "renameat2"
 	case unix.SYS_LINKAT:
 		return "linkat"
 	case unix.SYS_SYMLINKAT:
 		return "symlinkat"
+	case unix.SYS_FCHMOD:
+		return "fchmod"
 	case unix.SYS_FCHMODAT:
 		return "fchmodat"
+	case unix.SYS_FCHOWN:
+		return "fchown"
 	case unix.SYS_FCHOWNAT:
 		return "fchownat"
 	case unix.SYS_STATX:
@@ -392,6 +403,10 @@ func fileSyscallName(nr int32) string {
 		return "truncate"
 	case unix.SYS_FTRUNCATE:
 		return "ftruncate"
+	case unix.SYS_UTIMENSAT:
+		return "utimensat"
+	case unix.SYS_SETXATTR:
+		return "setxattr"
 	default:
 		return legacyFileSyscallName(nr)
 	}

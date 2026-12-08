@@ -236,7 +236,7 @@ func TestExtractLegacyFileArgs_Chown(t *testing.T) {
 
 func TestLegacyFileSyscallList(t *testing.T) {
 	list := legacyFileSyscallList()
-	assert.Len(t, list, 10)
+	assert.Len(t, list, 11)
 	// Verify all listed syscalls are recognized
 	for _, nr := range list {
 		assert.True(t, isLegacyFileSyscall(nr), "syscall %d from list not recognized", nr)
