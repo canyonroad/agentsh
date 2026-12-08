@@ -218,6 +218,76 @@ func TestProxyCloseUnblocksIdleConnectTunnel(t *testing.T) {
 	}
 }
 
+func TestProxyCloseCancelsInFlightHTTPUpstream(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstream.Close()
+
+	upCh := make(chan net.Conn, 1)
+	requestSeen := make(chan struct{})
+	go func() {
+		conn, acceptErr := upstream.Accept()
+		if acceptErr != nil {
+			return
+		}
+		upCh <- conn
+		br := bufio.NewReader(conn)
+		for {
+			line, readErr := br.ReadString('\n')
+			if readErr != nil {
+				return
+			}
+			if line == "\r\n" || line == "\n" {
+				close(requestSeen)
+				return
+			}
+		}
+	}()
+
+	p, proxyURL, err := StartProxy("127.0.0.1:0", "session-close-http", nil, nil, nil, &stubEmitter{})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	client, err := net.Dial("tcp", strings.TrimPrefix(proxyURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	target := upstream.Addr().String()
+	req := "GET http://" + target + "/slow HTTP/1.1\r\nHost: " + target + "\r\n\r\n"
+	if _, err := io.WriteString(client, req); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	select {
+	case <-requestSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream never received the proxied request")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		if upConn := <-upCh; upConn != nil {
+			_ = upConn.Close()
+		}
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close remained blocked after the upstream connection closed")
+		}
+		t.Fatal("Proxy.Close did not cancel an in-flight plain-HTTP upstream request")
+	}
+}
+
 func TestProxyUsesSessionPolicyEngineForNetworkChecks(t *testing.T) {
 	basePolicy := &policy.Policy{
 		Version: 1,
