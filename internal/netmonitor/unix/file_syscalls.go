@@ -30,11 +30,14 @@ func isFileSyscall(nr int32) bool {
 	case unix.SYS_OPENAT, unix.SYS_OPENAT2,
 		unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
 		unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
+		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
+		unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
 		unix.SYS_READLINKAT, unix.SYS_MKNODAT,
 		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
-		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+		unix.SYS_FSETXATTR, unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR,
+		unix.SYS_FREMOVEXATTR:
 		return true
 	default:
 		return isLegacyFileSyscall(nr)
@@ -207,6 +210,14 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 			Flags:   uint32(args.Arg3),
 		}
 
+	case unix.SYS_FCHMODAT2:
+		return FileArgs{
+			Dirfd:   int32(args.Arg0),
+			PathPtr: args.Arg1,
+			Mode:    uint32(args.Arg2),
+			Flags:   uint32(args.Arg3),
+		}
+
 	case unix.SYS_FCHOWNAT:
 		// fchownat(dirfd, path, owner, group, flags)
 		return FileArgs{
@@ -231,8 +242,12 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 			return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0), Flags: uint32(args.Arg3)}
 		}
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Flags: uint32(args.Arg3)}
-	case unix.SYS_SETXATTR:
+	case unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+		unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR:
 		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
+
+	case unix.SYS_FSETXATTR, unix.SYS_FREMOVEXATTR:
+		return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0)}
 
 	case unix.SYS_TRUNCATE:
 		// truncate(path, length) — no dirfd, follows symlinks.
@@ -350,7 +365,7 @@ func syscallToOperation(nr int32, flags uint32) string {
 		return "link"
 	case unix.SYS_SYMLINKAT:
 		return "symlink"
-	case unix.SYS_FCHMOD, unix.SYS_FCHMODAT:
+	case unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2:
 		return "chmod"
 	case unix.SYS_FCHOWN, unix.SYS_FCHOWNAT:
 		return "chown"
@@ -362,7 +377,9 @@ func syscallToOperation(nr int32, flags uint32) string {
 		return "readlink"
 	case unix.SYS_MKNODAT:
 		return "mknod"
-	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
+	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT,
+		unix.SYS_SETXATTR, unix.SYS_LSETXATTR, unix.SYS_FSETXATTR,
+		unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR, unix.SYS_FREMOVEXATTR:
 		return "write"
 	default:
 		return legacySyscallToOperation(nr, flags)
@@ -392,6 +409,8 @@ func fileSyscallName(nr int32) string {
 		return "fchmod"
 	case unix.SYS_FCHMODAT:
 		return "fchmodat"
+	case unix.SYS_FCHMODAT2:
+		return "fchmodat2"
 	case unix.SYS_FCHOWN:
 		return "fchown"
 	case unix.SYS_FCHOWNAT:
@@ -414,6 +433,16 @@ func fileSyscallName(nr int32) string {
 		return "utimensat"
 	case unix.SYS_SETXATTR:
 		return "setxattr"
+	case unix.SYS_LSETXATTR:
+		return "lsetxattr"
+	case unix.SYS_FSETXATTR:
+		return "fsetxattr"
+	case unix.SYS_REMOVEXATTR:
+		return "removexattr"
+	case unix.SYS_LREMOVEXATTR:
+		return "lremovexattr"
+	case unix.SYS_FREMOVEXATTR:
+		return "fremovexattr"
 	default:
 		return legacyFileSyscallName(nr)
 	}
@@ -503,6 +532,9 @@ func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error)
 }
 
 func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
+	if follow, ok := legacyFileSyscallFollowsLeaf(nr, flags); ok {
+		return follow
+	}
 	if isOpenSyscall(nr) {
 		return flags&unix.O_NOFOLLOW == 0 && flags&(unix.O_CREAT|unix.O_EXCL) != unix.O_CREAT|unix.O_EXCL &&
 			(nr != unix.SYS_OPENAT2 || resolveFlags&unix.RESOLVE_NO_SYMLINKS == 0)
@@ -512,8 +544,11 @@ func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
 		return false
 	case unix.SYS_LINKAT:
 		return flags&unix.AT_SYMLINK_FOLLOW != 0
-	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2, unix.SYS_FCHOWNAT, unix.SYS_UTIMENSAT:
+	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
+		unix.SYS_FCHOWNAT, unix.SYS_FCHMODAT2, unix.SYS_UTIMENSAT:
 		return flags&unix.AT_SYMLINK_NOFOLLOW == 0
+	case unix.SYS_LSETXATTR, unix.SYS_LREMOVEXATTR:
+		return false
 	}
 	switch syscallToOperation(nr, flags) {
 	case "delete", "rmdir", "rename", "link", "mkdir", "mknod", "symlink":

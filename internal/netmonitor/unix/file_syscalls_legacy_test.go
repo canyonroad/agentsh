@@ -3,9 +3,12 @@
 package unix
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,6 +24,10 @@ func TestIsLegacyFileSyscall(t *testing.T) {
 		unix.SYS_SYMLINK,
 		unix.SYS_CHMOD,
 		unix.SYS_CHOWN,
+		unix.SYS_LCHOWN,
+		unix.SYS_UTIME,
+		unix.SYS_UTIMES,
+		unix.SYS_FUTIMESAT,
 	}
 
 	for _, nr := range legacySyscalls {
@@ -58,6 +65,10 @@ func TestLegacySyscallToOperation(t *testing.T) {
 		{"symlink", unix.SYS_SYMLINK, 0, "symlink"},
 		{"chmod", unix.SYS_CHMOD, 0, "chmod"},
 		{"chown", unix.SYS_CHOWN, 0, "chown"},
+		{"lchown", unix.SYS_LCHOWN, 0, "chown"},
+		{"utime", unix.SYS_UTIME, 0, "write"},
+		{"utimes", unix.SYS_UTIMES, 0, "write"},
+		{"futimesat", unix.SYS_FUTIMESAT, 0, "write"},
 	}
 
 	for _, tt := range tests {
@@ -85,6 +96,10 @@ func TestLegacyFileSyscallName(t *testing.T) {
 		{unix.SYS_SYMLINK, "symlink"},
 		{unix.SYS_CHMOD, "chmod"},
 		{unix.SYS_CHOWN, "chown"},
+		{unix.SYS_LCHOWN, "lchown"},
+		{unix.SYS_UTIME, "utime"},
+		{unix.SYS_UTIMES, "utimes"},
+		{unix.SYS_FUTIMESAT, "futimesat"},
 	}
 
 	for _, tt := range tests {
@@ -236,11 +251,69 @@ func TestExtractLegacyFileArgs_Chown(t *testing.T) {
 
 func TestLegacyFileSyscallList(t *testing.T) {
 	list := legacyFileSyscallList()
-	assert.Len(t, list, 11)
+	assert.Len(t, list, 15)
 	// Verify all listed syscalls are recognized
 	for _, nr := range list {
 		assert.True(t, isLegacyFileSyscall(nr), "syscall %d from list not recognized", nr)
 		assert.True(t, isFileSyscall(nr), "syscall %d from list not recognized by isFileSyscall", nr)
+	}
+}
+
+func TestExtractLegacyMutationVariantFileArgs(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		nr   int32
+	}{
+		{name: "lchown", nr: unix.SYS_LCHOWN},
+		{name: "utime", nr: unix.SYS_UTIME},
+		{name: "utimes", nr: unix.SYS_UTIMES},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fa := extractFileArgs(SyscallArgs{Nr: tt.nr, Arg0: 0x3000})
+			assert.Equal(t, int32(unix.AT_FDCWD), fa.Dirfd)
+			assert.Equal(t, uint64(0x3000), fa.PathPtr)
+		})
+	}
+
+	t.Run("futimesat path", func(t *testing.T) {
+		fa := extractFileArgs(SyscallArgs{Nr: unix.SYS_FUTIMESAT, Arg0: 4, Arg1: 0x4000})
+		assert.Equal(t, int32(4), fa.Dirfd)
+		assert.Equal(t, uint64(0x4000), fa.PathPtr)
+		assert.False(t, fa.HasFdPath)
+	})
+
+	t.Run("futimesat null path", func(t *testing.T) {
+		fa := extractFileArgs(SyscallArgs{Nr: unix.SYS_FUTIMESAT, Arg0: 4})
+		assert.True(t, fa.HasFdPath)
+		assert.Equal(t, int32(4), fa.FdPath)
+	})
+}
+
+func TestLegacyMutationVariantLeafSemantics(t *testing.T) {
+	assert.False(t, fileSyscallFollowsLeaf(unix.SYS_LCHOWN, 0, 0))
+	for _, nr := range []int32{unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT} {
+		assert.True(t, fileSyscallFollowsLeaf(nr, 0, 0), fileSyscallName(nr))
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.WriteFile(target, nil, 0o600))
+	require.NoError(t, os.Symlink(target, link))
+	for _, tt := range []struct {
+		nr   int32
+		want string
+	}{
+		{nr: unix.SYS_LCHOWN, want: link},
+		{nr: unix.SYS_UTIME, want: target},
+		{nr: unix.SYS_UTIMES, want: target},
+	} {
+		t.Run(fileSyscallName(tt.nr), func(t *testing.T) {
+			args := extractFileArgs(SyscallArgs{Nr: tt.nr, Arg0: pathToPtr(t, link)})
+			resolved, _, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, args, link, "")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, resolved)
+		})
 	}
 }
 

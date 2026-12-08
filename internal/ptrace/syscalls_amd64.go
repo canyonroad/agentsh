@@ -8,7 +8,8 @@ func isLegacyFileSyscall(nr int) bool {
 	switch nr {
 	case unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK, unix.SYS_RENAME,
 		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_LINK,
-		unix.SYS_SYMLINK, unix.SYS_CHMOD, unix.SYS_CHOWN:
+		unix.SYS_SYMLINK, unix.SYS_CHMOD, unix.SYS_CHOWN,
+		unix.SYS_LCHOWN, unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT:
 		return true
 	}
 	return false
@@ -19,6 +20,7 @@ func legacyFileSyscalls() []int {
 		unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK, unix.SYS_RENAME,
 		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_LINK,
 		unix.SYS_SYMLINK, unix.SYS_CHMOD, unix.SYS_CHOWN,
+		unix.SYS_LCHOWN, unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT,
 	}
 }
 
@@ -28,8 +30,11 @@ func legacyFilePathArgIndex(nr int) int {
 	switch nr {
 	case unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK,
 		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD,
-		unix.SYS_CHMOD, unix.SYS_CHOWN:
+		unix.SYS_CHMOD, unix.SYS_CHOWN, unix.SYS_LCHOWN,
+		unix.SYS_UTIME, unix.SYS_UTIMES:
 		return 0
+	case unix.SYS_FUTIMESAT:
+		return 1 // path; dirfd is arg0
 	case unix.SYS_RENAME:
 		return 0 // oldpath; newpath is arg1
 	case unix.SYS_LINK:

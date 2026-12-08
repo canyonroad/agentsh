@@ -22,3 +22,6 @@ func legacySyscallToOperation(nr int32, flags uint32) string { return "" }
 
 // legacyFileSyscallName returns empty string on non-amd64 architectures.
 func legacyFileSyscallName(nr int32) string { return "" }
+
+// legacyFileSyscallFollowsLeaf reports no legacy leaf semantics off amd64.
+func legacyFileSyscallFollowsLeaf(nr int32, flags uint32) (bool, bool) { return false, false }

@@ -28,7 +28,9 @@ func syscallToOperation(nr int, flags int) string {
 		return "mkdir"
 	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		return "rename"
-	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
+	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT,
+		unix.SYS_SETXATTR, unix.SYS_LSETXATTR, unix.SYS_FSETXATTR,
+		unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR, unix.SYS_FREMOVEXATTR:
 		return "write"
 	case unix.SYS_MKNODAT:
 		return "mknod"
@@ -142,26 +144,26 @@ func resolveViaProc(tid int, path string) (string, error) {
 	procRoot := fmt.Sprintf("/proc/%d/root", tid)
 	const maxLinks = 255
 
-	clean := filepath.Clean(path)
-	parts := strings.Split(clean, "/")
-	var components []string
-	for _, p := range parts {
-		if p != "" {
-			components = append(components, p)
-		}
-	}
-
-	resolved := ""
+	// Preserve raw components: the kernel resolves a symlink before applying
+	// a following "..", so cleaning the whole path first changes the subject.
+	resolved := string(filepath.Separator)
+	pending := strings.Split(path, string(filepath.Separator))
 	linkCount := 0
 
-	for len(components) > 0 {
-		part := components[0]
-		components = components[1:]
+	for len(pending) > 0 {
+		part := pending[0]
+		pending = pending[1:]
 
-		candidate := resolved + "/" + part
-		procPath := procRoot + candidate
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
 
-		fi, err := os.Lstat(procPath)
+		candidate := filepath.Join(resolved, part)
+		fi, err := os.Lstat(procRoot + candidate)
 		if err != nil {
 			return "", err
 		}
@@ -171,39 +173,35 @@ func resolveViaProc(tid int, path string) (string, error) {
 			if linkCount > maxLinks {
 				return "", fmt.Errorf("resolveViaProc: too many symlinks resolving %q", path)
 			}
-			target, err := os.Readlink(procPath)
+			target, err := os.Readlink(procRoot + candidate)
 			if err != nil {
 				return "", err
 			}
-
 			if filepath.IsAbs(target) {
-				resolved = ""
+				resolved = string(filepath.Separator)
 			}
-			// Prepend target components to remaining work.
-			targetParts := strings.Split(filepath.Clean(target), "/")
-			var newComponents []string
-			for _, p := range targetParts {
-				if p != "" {
-					newComponents = append(newComponents, p)
-				}
-			}
-			components = append(newComponents, components...)
-		} else {
-			resolved = candidate
+			// Prepend raw target components so target ".." is applied after
+			// any symlink that precedes it, not before.
+			targetParts := strings.Split(target, string(filepath.Separator))
+			pending = append(targetParts, pending...)
+			continue
 		}
+
+		if len(pending) > 0 && !fi.IsDir() {
+			return "", unix.ENOTDIR
+		}
+		resolved = candidate
 	}
 
-	if resolved == "" {
-		resolved = "/"
-	}
 	return filepath.Clean(resolved), nil
 }
 
 // resolveParentViaProc resolves the parent directory through /proc/<tid>/root
 // and joins with the basename.
 func resolveParentViaProc(tid int, full string) (string, error) {
-	dir := filepath.Dir(full)
-	base := filepath.Base(full)
+	// Split without cleaning: filepath.Dir would collapse symlink/..
+	// components before the parent is resolved.
+	dir, base := filepath.Split(full)
 	resolvedDir, err := resolveViaProc(tid, dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -379,17 +377,26 @@ func (t *Tracer) extractFileArgs(tid int, nr int, args [6]uint64) (path, path2 s
 		path, err = resolvePath(tid, unix.AT_FDCWD, rawPath)
 		return path, "", 0, err
 
-	case unix.SYS_FTRUNCATE, unix.SYS_FCHMOD, unix.SYS_FCHOWN:
+	case unix.SYS_FTRUNCATE, unix.SYS_FCHMOD, unix.SYS_FCHOWN,
+		unix.SYS_FSETXATTR, unix.SYS_FREMOVEXATTR:
 		// These syscalls operate on the file named by fd.
 		path, err := resolveDirFD(tid, int(int32(args[0])))
 		return path, "", 0, err
 
-	case unix.SYS_SETXATTR:
+	case unix.SYS_SETXATTR, unix.SYS_REMOVEXATTR:
 		rawPath, err := t.readString(tid, args[0], 4096)
 		if err != nil {
 			return "", "", 0, err
 		}
 		path, err = resolvePath(tid, unix.AT_FDCWD, rawPath)
+		return path, "", 0, err
+
+	case unix.SYS_LSETXATTR, unix.SYS_LREMOVEXATTR:
+		rawPath, err := t.readString(tid, args[0], 4096)
+		if err != nil {
+			return "", "", 0, err
+		}
+		path, err = resolvePathNoFollow(tid, unix.AT_FDCWD, rawPath)
 		return path, "", 0, err
 
 	case unix.SYS_UTIMENSAT:
@@ -580,6 +587,20 @@ func (t *Tracer) extractLegacyFileArgs(tid int, nr int, args [6]uint64) (path, p
 		return linkPath, target, 0, nil
 	}
 
+	if isLegacyFutimesatSyscall(nr) {
+		dirfd := int(int32(args[0]))
+		if args[1] == 0 {
+			path, err := resolveDirFD(tid, dirfd)
+			return path, "", 0, err
+		}
+		rawPath, err := t.readString(tid, args[1], 4096)
+		if err != nil {
+			return "", "", 0, err
+		}
+		path, err = resolvePath(tid, dirfd, rawPath)
+		return path, "", 0, err
+	}
+
 	pathPtr := args[0]
 	rawPath, err := t.readString(tid, pathPtr, 4096)
 	if err != nil {
@@ -618,8 +639,15 @@ func (t *Tracer) extractLegacyFileArgs(tid int, nr int, args [6]uint64) (path, p
 		}
 		path2, err = resolvePathNoFollow(tid, unix.AT_FDCWD, rawPath2)
 		return path, path2, 0, err
+	case isLegacyNoFollowChownSyscall(nr):
+		// lchown acts on the directory entry, not the symlink target.
+		path, err = resolvePathNoFollow(tid, unix.AT_FDCWD, rawPath)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return path, "", 0, nil
 	case isLegacyChmodChownSyscall(nr):
-		// chmod/chown follow symlinks on the final component.
+		// chmod/chown/utime/utimes follow symlinks on the final component.
 		path, err = resolvePath(tid, unix.AT_FDCWD, rawPath)
 		if err != nil {
 			return "", "", 0, err

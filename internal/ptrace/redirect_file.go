@@ -29,6 +29,9 @@ func filePathArgIndex(nr int) int {
 		return 1
 	case unix.SYS_FCHOWNAT:
 		return 1
+	case unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+		unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR:
+		return 0
 	case unix.SYS_RENAMEAT2:
 		return 1
 	case unix.SYS_LINKAT:

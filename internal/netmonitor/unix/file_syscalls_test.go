@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/seccomp/libseccomp-golang"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -726,7 +727,7 @@ func TestResolveFileSymlinks_SyscallLeafSemantics(t *testing.T) {
 			assert.NoError(t, err)
 			want := link
 			switch fileSyscallName(nr) {
-			case "open", "creat", "chmod", "chown":
+			case "open", "creat", "chmod", "chown", "utime", "utimes", "futimesat":
 				want = target
 			}
 			assert.Equal(t, want, resolved)
@@ -1035,4 +1036,99 @@ func TestResolveFileSymlinks_DescriptorDoesNotFollowLeaf(t *testing.T) {
 	resolved, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_UTIMENSAT, args, path, "")
 	require.NoError(t, err)
 	assert.Equal(t, link, resolved)
+}
+
+func TestMutationVariantFileSyscallCoverage(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		nr   int32
+		op   string
+	}{
+		{name: "fchmodat2", nr: unix.SYS_FCHMODAT2, op: "chmod"},
+		{name: "lsetxattr", nr: unix.SYS_LSETXATTR, op: "write"},
+		{name: "fsetxattr", nr: unix.SYS_FSETXATTR, op: "write"},
+		{name: "removexattr", nr: unix.SYS_REMOVEXATTR, op: "write"},
+		{name: "lremovexattr", nr: unix.SYS_LREMOVEXATTR, op: "write"},
+		{name: "fremovexattr", nr: unix.SYS_FREMOVEXATTR, op: "write"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, isFileSyscall(tt.nr), "not routed to the file handler")
+			assert.Equal(t, tt.op, syscallToOperation(tt.nr, 0))
+			assert.Equal(t, tt.name, fileSyscallName(tt.nr))
+		})
+	}
+}
+
+func TestExtractMutationVariantFileArgs(t *testing.T) {
+	t.Run("fchmodat2", func(t *testing.T) {
+		fa := extractFileArgs(SyscallArgs{
+			Nr: unix.SYS_FCHMODAT2, Arg0: uint64(int64(int32(3))), Arg1: 0x1000, Arg2: 0o755, Arg3: unix.AT_SYMLINK_NOFOLLOW,
+		})
+		assert.Equal(t, int32(3), fa.Dirfd)
+		assert.Equal(t, uint64(0x1000), fa.PathPtr)
+		assert.Equal(t, uint32(0o755), fa.Mode)
+		assert.Equal(t, uint32(unix.AT_SYMLINK_NOFOLLOW), fa.Flags)
+	})
+	for _, tt := range []struct {
+		name string
+		nr   int32
+	}{
+		{name: "lsetxattr", nr: unix.SYS_LSETXATTR},
+		{name: "removexattr", nr: unix.SYS_REMOVEXATTR},
+		{name: "lremovexattr", nr: unix.SYS_LREMOVEXATTR},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fa := extractFileArgs(SyscallArgs{Nr: tt.nr, Arg0: 0x2000})
+			assert.Equal(t, int32(unix.AT_FDCWD), fa.Dirfd)
+			assert.Equal(t, uint64(0x2000), fa.PathPtr)
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		nr   int32
+	}{
+		{name: "fsetxattr", nr: unix.SYS_FSETXATTR},
+		{name: "fremovexattr", nr: unix.SYS_FREMOVEXATTR},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fa := extractFileArgs(SyscallArgs{Nr: tt.nr, Arg0: 7})
+			assert.True(t, fa.HasFdPath)
+			assert.Equal(t, int32(7), fa.FdPath)
+		})
+	}
+}
+
+func TestMutationVariantNotifyRules(t *testing.T) {
+	recorder := &recordingFileRuleAdder{}
+	_, err := installFileMonitorRules(recorder, seccomp.ActNotify, false)
+	require.NoError(t, err)
+	for _, nr := range []int{
+		unix.SYS_FCHMODAT2,
+		unix.SYS_LSETXATTR,
+		unix.SYS_FSETXATTR,
+		unix.SYS_REMOVEXATTR,
+		unix.SYS_LREMOVEXATTR,
+		unix.SYS_FREMOVEXATTR,
+	} {
+		assert.True(t, recorder.hasUnconditional(nr), "%s missing notify rule", fileSyscallName(int32(nr)))
+	}
+}
+
+func TestMutationVariantLeafSemantics(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		nr     int32
+		flags  uint32
+		follow bool
+	}{
+		{name: "fchmodat2 follows", nr: unix.SYS_FCHMODAT2, follow: true},
+		{name: "fchmodat2 nofollow", nr: unix.SYS_FCHMODAT2, flags: unix.AT_SYMLINK_NOFOLLOW, follow: false},
+		{name: "removexattr follows", nr: unix.SYS_REMOVEXATTR, follow: true},
+		{name: "lsetxattr nofollow", nr: unix.SYS_LSETXATTR, follow: false},
+		{name: "lremovexattr nofollow", nr: unix.SYS_LREMOVEXATTR, follow: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.follow, fileSyscallFollowsLeaf(tt.nr, tt.flags, 0))
+		})
+	}
 }

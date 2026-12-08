@@ -15,7 +15,9 @@ func isFileSyscall(nr int) bool {
 		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
 		unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
-		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+		unix.SYS_FSETXATTR, unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR,
+		unix.SYS_FREMOVEXATTR:
 		return true
 	}
 	return isLegacyFileSyscall(nr)
@@ -75,7 +77,9 @@ func narrowTracedSyscallNumbers(cfg *TracerConfig) []int {
 			unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
 			unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 			unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
-			unix.SYS_UTIMENSAT, unix.SYS_SETXATTR,
+			unix.SYS_UTIMENSAT, unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+			unix.SYS_FSETXATTR, unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR,
+			unix.SYS_FREMOVEXATTR,
 		)
 		nums = append(nums, legacyFileSyscalls()...)
 	}
@@ -114,7 +118,9 @@ func AllFileSyscalls() []int {
 		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
 		unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
-		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR,
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR, unix.SYS_LSETXATTR,
+		unix.SYS_FSETXATTR, unix.SYS_REMOVEXATTR, unix.SYS_LREMOVEXATTR,
+		unix.SYS_FREMOVEXATTR,
 	}
 	nums = append(nums, legacyFileSyscalls()...)
 	return nums
