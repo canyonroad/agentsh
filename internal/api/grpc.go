@@ -907,38 +907,53 @@ func mustProtoJSON(in *structpb.Struct) []byte {
 
 func GRPCUnaryAuthInterceptor(app *App) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := grpcAuth(app, ctx); err != nil {
+		ctx, err := grpcAuth(app, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := grpcAuthorize(app, ctx, info.FullMethod); err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
 	}
 }
 
+type grpcAuthServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *grpcAuthServerStream) Context() context.Context { return s.ctx }
+
 func GRPCStreamAuthInterceptor(app *App) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := grpcAuth(app, ss.Context()); err != nil {
+		ctx, err := grpcAuth(app, ss.Context())
+		if err != nil {
 			return err
 		}
-		return handler(srv, ss)
+		if err := grpcAuthorize(app, ctx, info.FullMethod); err != nil {
+			return err
+		}
+		return handler(srv, &grpcAuthServerStream{ServerStream: ss, ctx: ctx})
 	}
 }
 
-func grpcAuth(app *App, ctx context.Context) error {
+func grpcAuth(app *App, ctx context.Context) (context.Context, error) {
 	if app == nil || app.cfg == nil {
-		return status.Error(codes.Internal, "server not initialized")
+		return nil, status.Error(codes.Internal, "server not initialized")
 	}
 	if app.cfg.Development.DisableAuth || strings.EqualFold(app.cfg.Auth.Type, "none") {
-		return nil
+		return ctx, nil
 	}
 	if !strings.EqualFold(app.cfg.Auth.Type, "api_key") {
-		return status.Error(codes.Unauthenticated, "unsupported auth type")
+		return nil, status.Error(codes.Unauthenticated, "unsupported auth type")
 	}
 	if app.apiKeyAuth == nil {
-		return status.Error(codes.Unavailable, "api key auth enabled but keys not loaded")
+		return nil, status.Error(codes.Unavailable, "api key auth enabled but keys not loaded")
 	}
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return status.Error(codes.Unauthenticated, "unauthorized")
+		return nil, status.Error(codes.Unauthenticated, "unauthorized")
 	}
 
 	headerName := strings.ToLower(strings.TrimSpace(app.apiKeyAuth.HeaderName()))
@@ -947,7 +962,25 @@ func grpcAuth(app *App, ctx context.Context) error {
 		key = firstMetadataValue(md, defaultGRPCAPIKeyMetadata)
 	}
 	if key == "" || !app.apiKeyAuth.IsAllowed(key) {
-		return status.Error(codes.Unauthenticated, "unauthorized")
+		return nil, status.Error(codes.Unauthenticated, "unauthorized")
+	}
+	return context.WithValue(ctx, ctxKeyRole, app.apiKeyAuth.RoleForKey(key)), nil
+}
+
+func grpcAuthorize(app *App, ctx context.Context, method string) error {
+	switch method {
+	case grpcMethodListApprovals, grpcMethodResolveApproval:
+		// Match HTTP requireRoles; session management and PolicyTest have no role gate.
+		if app.cfg.Development.DisableAuth || strings.EqualFold(app.cfg.Auth.Type, "none") {
+			return status.Error(codes.PermissionDenied, "approvals endpoints require auth")
+		}
+		role, _ := ctx.Value(ctxKeyRole).(string)
+		if role == "" {
+			return status.Error(codes.Unauthenticated, "unauthorized")
+		}
+		if role != "approver" && role != "admin" {
+			return status.Error(codes.PermissionDenied, "forbidden")
+		}
 	}
 	return nil
 }
