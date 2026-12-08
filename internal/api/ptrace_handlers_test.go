@@ -398,6 +398,73 @@ func TestHandleNetwork_DnsRedirect(t *testing.T) {
 	}
 }
 
+func newNetworkDecisionEngine(t *testing.T, decision string) *policy.Engine {
+	t.Helper()
+	p := &policy.Policy{
+		Version: 1,
+		Name:    "test-network-decision",
+		NetworkRules: []policy.NetworkRule{
+			{Name: "only-rule", Domains: []string{"example.com"}, Decision: decision},
+		},
+	}
+	// Approvals and redirects enforced so the effective decision equals the
+	// policy decision instead of being folded into deny/allow by mode.
+	engine, err := policy.NewEngine(p, true, true)
+	if err != nil {
+		t.Fatalf("NewEngine(%q): %v", decision, err)
+	}
+	return engine
+}
+
+// TestHandleNetwork_DecisionAllowMatrix pins which decisions the ptrace network
+// router permits. ptrace has no synchronous approval prompt and no network
+// redirect target, so only allow (audit and soft_delete fold into allow) may
+// resume the syscall; approve and redirect must fail closed (#471).
+func TestHandleNetwork_DecisionAllowMatrix(t *testing.T) {
+	tests := []struct {
+		name       string
+		decision   string
+		wantAllow  bool
+		wantAction string
+	}{
+		{name: "allow", decision: "allow", wantAllow: true, wantAction: "allow"},
+		{name: "audit", decision: "audit", wantAllow: true, wantAction: "allow"},
+		{name: "soft_delete", decision: "soft_delete", wantAllow: true, wantAction: "allow"},
+		{name: "deny", decision: "deny", wantAction: "deny"},
+		{name: "approve", decision: "approve", wantAction: "deny"},
+		{name: "redirect", decision: "redirect", wantAction: "deny"},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router, mgr := newTestRouter(t, "")
+			sess, err := mgr.CreateWithID(fmt.Sprintf("test-network-decision-%d", i), t.TempDir(), "")
+			if err != nil {
+				t.Fatalf("CreateWithID: %v", err)
+			}
+			sess.SetPolicyEngine(newNetworkDecisionEngine(t, tt.decision))
+
+			result := router.HandleNetwork(context.Background(), ptrace.NetworkContext{
+				SessionID: sess.ID,
+				PID:       1234,
+				Operation: "connect",
+				Address:   "example.com",
+				Port:      443,
+			})
+
+			if result.Allow != tt.wantAllow {
+				t.Errorf("decision %q: Allow = %v, want %v", tt.decision, result.Allow, tt.wantAllow)
+			}
+			if result.Action != tt.wantAction {
+				t.Errorf("decision %q: Action = %q, want %q", tt.decision, result.Action, tt.wantAction)
+			}
+			if !tt.wantAllow && result.Errno != int32(syscall.EACCES) {
+				t.Errorf("decision %q: Errno = %d, want EACCES (%d)", tt.decision, result.Errno, syscall.EACCES)
+			}
+		})
+	}
+}
+
 func TestHandleFile_SoftDeleteNoTrashDir(t *testing.T) {
 	// When trash path resolves to empty (no workspace), soft-delete denies.
 	router, mgr := newTestRouter(t, "")
