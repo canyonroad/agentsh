@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -364,13 +365,13 @@ func TestResolvePathAt_Absolute(t *testing.T) {
 	assert.Equal(t, "/usr/bin/ls", result)
 }
 
-func TestResolvePathAt_AbsoluteClean(t *testing.T) {
+func TestResolvePathAt_AbsolutePreservesComponents(t *testing.T) {
 	pid := os.Getpid()
 	ptr := pathToPtr(t, "/usr/bin/../lib/test")
 
 	result, err := resolvePathAt(pid, -100, ptr)
 	assert.NoError(t, err)
-	assert.Equal(t, "/usr/lib/test", result)
+	assert.Equal(t, "/usr/bin/../lib/test", result)
 }
 
 func TestResolvePathAt_RelativeATFDCWD(t *testing.T) {
@@ -789,5 +790,76 @@ func TestResolveFileSymlinks_ReportsResolutionFailure(t *testing.T) {
 	_, _, _, err := resolveFileSymlinks(-1, unix.SYS_OPENAT, FileArgs{}, filepath.Join(t.TempDir(), "link"), "")
 	if err == nil {
 		t.Fatal("expected resolution error")
+	}
+}
+
+func TestResolveFileSymlinks_SymlinkThenDotDot(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "allowed")
+	denied := filepath.Join(dir, "denied")
+	require.NoError(t, os.MkdirAll(filepath.Join(denied, "subdir"), 0o700))
+	require.NoError(t, os.Mkdir(allowed, 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(denied, "subdir"), filepath.Join(allowed, "jump")))
+	parent := filepath.Join(dir, "parent")
+	require.NoError(t, os.Symlink(filepath.Join(denied, "subdir"), parent))
+	victim := filepath.Join(denied, "victim")
+	require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o600))
+	dirfd, err := os.Open(allowed)
+	require.NoError(t, err)
+	defer dirfd.Close()
+	policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		victim: {Decision: "deny", EffectiveDecision: "deny", Rule: "denied"},
+	}}
+	handler := NewFileHandler(policy, NewMountRegistry(), nil, true)
+	for _, input := range []struct {
+		name string
+		path string
+		fd   int32
+	}{
+		{"absolute", allowed + string(filepath.Separator) + strings.Join([]string{"jump", "..", "victim"}, string(filepath.Separator)), unix.AT_FDCWD},
+		{"dirfd relative", strings.Join([]string{"jump", "..", "victim"}, string(filepath.Separator)), int32(dirfd.Fd())},
+		{"symlinked parent", parent + string(filepath.Separator) + strings.Join([]string{"..", "victim"}, string(filepath.Separator)), unix.AT_FDCWD},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			for _, fallback := range []bool{false, true} {
+				path, err := resolvePathAtImpl(os.Getpid(), input.fd, pathToPtr(t, input.path), fallback)
+				require.NoError(t, err)
+				for _, operand := range []string{"unlink", "rename source", "rename destination", "open"} {
+					t.Run(fmt.Sprintf("%s/fallback=%v", operand, fallback), func(t *testing.T) {
+						nr := int32(unix.SYS_UNLINKAT)
+						primary, second := path, ""
+						switch operand {
+						case "rename source":
+							nr, second = unix.SYS_RENAMEAT, filepath.Join(allowed, "new")
+						case "rename destination":
+							nr, primary, second = unix.SYS_RENAMEAT2, filepath.Join(allowed, "old"), path
+						case "open":
+							nr = unix.SYS_OPENAT
+						}
+						resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), nr, FileArgs{}, primary, second)
+						require.NoError(t, err)
+						if operand == "rename destination" {
+							assert.Equal(t, victim, resolved2)
+						} else {
+							assert.Equal(t, victim, resolved)
+						}
+						result, _ := handler.Handle(FileRequest{PID: os.Getpid(), Syscall: nr,
+							Path: resolved, Path2: resolved2, Operation: syscallToOperation(nr, 0)})
+						assert.Equal(t, ActionDeny, result.Action)
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestResolveTraceeSymlink_DotDotRequiresDirectory(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for _, component := range []string{"file", "missing"} {
+		path := filepath.Join(dir, component) + string(filepath.Separator) + ".." + string(filepath.Separator) + "victim"
+		_, err := resolveTraceeSymlink(os.Getpid(), path, false)
+		assert.Error(t, err, "the component preceding .. must exist and be a directory")
 	}
 }

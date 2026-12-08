@@ -438,58 +438,68 @@ func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error)
 	if !filepath.IsAbs(path) {
 		return path, nil
 	}
-	var base string
-	if !followLeaf {
-		base = filepath.Base(path)
-		path = filepath.Dir(path)
-	}
-	// Only resolve a descriptor alias at the leaf when the syscall follows it.
-	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
-		path = resolved
-	}
-	for _, alias := range []string{"/proc/self", "/proc/thread-self"} {
-		if path == alias || strings.HasPrefix(path, alias+string(filepath.Separator)) {
-			path = filepath.Join("/proc", strconv.Itoa(pid), strings.TrimPrefix(path, alias))
-			break
-		}
-	}
-	// Resolve the magic link itself first: EvalSymlinks("/proc/<pid>/root/...")
-	// can mis-handle it (gVisor), which would silently return the link path.
-	root, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/root")
+	root, err := os.Readlink(filepath.Join(string(filepath.Separator), "proc", strconv.Itoa(pid), "root"))
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(root, path))
-	if err != nil {
-		if !os.IsNotExist(err) {
+	separator := string(filepath.Separator)
+	resolved := separator
+	pending := strings.Split(path, separator)
+	links := 0
+	allowMissing := true
+	for len(pending) > 0 {
+		component := pending[0]
+		pending = pending[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			// Pop only resolved components: a preceding symlink may have changed the parent.
+			resolved = filepath.Dir(resolved)
+			if _, err := os.Lstat(filepath.Join(root, resolved)); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if resolved == filepath.Join(separator, "proc") && (component == "self" || component == "thread-self") {
+			component = strconv.Itoa(pid)
+		}
+		next := filepath.Join(resolved, component)
+		info, err := os.Lstat(filepath.Join(root, next))
+		if err != nil {
+			if os.IsNotExist(err) && len(pending) == 0 && allowMissing {
+				return next, nil
+			}
 			return "", err
 		}
-		// shortcut: deny dangling leaves; resolve intended targets if symlink creates must be supported.
-		if _, statErr := os.Lstat(filepath.Join(root, path)); !os.IsNotExist(statErr) {
-			return "", err
+		if len(pending) == 0 && !followLeaf {
+			return next, nil
 		}
-		// Nonexistent leaf (create): resolve the parent, keep the basename.
-		dir, base := filepath.Split(path)
-		if dir == "" {
-			return "", err
+		if info.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 40 {
+				return "", unix.ELOOP
+			}
+			target, err := os.Readlink(filepath.Join(root, next))
+			if err != nil {
+				return "", err
+			}
+			// shortcut: deny dangling leaves; resolve intended targets if symlink creates must be supported.
+			if len(pending) == 0 {
+				allowMissing = false
+			}
+			if filepath.IsAbs(target) {
+				resolved = separator
+			}
+			pending = append(strings.Split(target, separator), pending...)
+			continue
 		}
-		rdir, derr := filepath.EvalSymlinks(filepath.Join(root, filepath.Clean(dir)))
-		if derr != nil {
-			return "", err
+		if len(pending) > 0 && !info.IsDir() {
+			return "", unix.ENOTDIR
 		}
-		resolved = filepath.Join(rdir, base)
+		resolved = next
 	}
-	relToRoot, err := filepath.Rel(root, resolved)
-	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("resolved path %q escapes tracee root %q", resolved, root)
-	}
-	// Keep the tracee-absolute form: "/" + "etc/x" must stay "/etc/x", since a
-	// non-absolute path is allowed without evaluation by the file handler.
-	rel := strings.TrimPrefix(resolved, root)
-	if !strings.HasPrefix(rel, string(filepath.Separator)) {
-		rel = string(filepath.Separator) + rel
-	}
-	return filepath.Join(rel, base), nil
+	return resolved, nil
 }
 
 func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
@@ -530,8 +540,8 @@ func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 
 }
 
 // resolvePathAt reads a path string from tracee memory and resolves it
-// relative to the given dirfd. If the path is absolute, it is cleaned
-// and returned directly. If relative, it is resolved against:
+// relative to the given dirfd, preserving components for symlink traversal.
+// If relative, it is resolved against:
 //   - /proc/<pid>/cwd when dirfd == AT_FDCWD (-100)
 //   - /proc/<pid>/fd/<dirfd> otherwise
 func resolvePathAt(pid int, dirfd int32, pathPtr uint64) (string, error) {
@@ -557,9 +567,9 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 		return "", fmt.Errorf("read path from tracee: %w", err)
 	}
 
-	// Absolute path: clean and return
+	// Do not clean before symlink traversal: link/.. need not name its lexical parent.
 	if filepath.IsAbs(path) {
-		return filepath.Clean(path), nil
+		return path, nil
 	}
 
 	// Relative path: resolve against dirfd
@@ -569,7 +579,7 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 		if err != nil {
 			return "", fmt.Errorf("resolve cwd for pid %d: %w", pid, err)
 		}
-		return filepath.Clean(filepath.Join(cwd, path)), nil
+		return cwd + string(filepath.Separator) + path, nil
 	}
 
 	// Resolve relative to dirfd
@@ -577,7 +587,7 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 	if err != nil {
 		return "", fmt.Errorf("resolve fd %d for pid %d: %w", dirfd, pid, err)
 	}
-	return filepath.Clean(filepath.Join(dirPath, path)), nil
+	return dirPath + string(filepath.Separator) + path, nil
 }
 
 // resolveProcFD detects and resolves /proc/self/fd/N, /proc/thread-self/fd/N,
@@ -645,7 +655,7 @@ func resolveProcFD(pid int, path string) (string, bool) {
 		if err != nil || !fi.IsDir() {
 			return path, false
 		}
-		target = filepath.Clean(target + suffix)
+		target += suffix // Preserve unresolved symlink/.. components.
 	}
 	return target, true
 }
