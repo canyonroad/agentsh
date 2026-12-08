@@ -1114,6 +1114,17 @@ func TestMutationVariantNotifyRules(t *testing.T) {
 	}
 }
 
+func TestIsFdBoundFileOperation(t *testing.T) {
+	assert.True(t, isFdBoundFileOperation(os.Getpid(), unix.SYS_FTRUNCATE, FileArgs{HasFdPath: true, FdPath: 3}))
+	assert.False(t, isFdBoundFileOperation(os.Getpid(), unix.SYS_UNLINKAT, FileArgs{PathPtr: pathToPtr(t, "/tmp/x")}))
+	assert.True(t, isFdBoundFileOperation(os.Getpid(), unix.SYS_FCHMODAT2, FileArgs{
+		PathPtr: pathToPtr(t, ""), Flags: unix.AT_EMPTY_PATH,
+	}))
+	assert.False(t, isFdBoundFileOperation(os.Getpid(), unix.SYS_FCHMODAT2, FileArgs{
+		PathPtr: pathToPtr(t, "file"), Flags: unix.AT_EMPTY_PATH,
+	}))
+}
+
 func TestMutationVariantLeafSemantics(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

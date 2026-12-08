@@ -79,6 +79,15 @@ func createFileHandler(cfg config.SandboxSeccompFileMonitorConfig, pol *policy.E
 	registry := getMountRegistry()
 	enforce := config.FileMonitorBoolWithDefault(cfg.EnforceWithoutFUSE, false)
 	handler := unixmon.NewFileHandler(policyChecker, registry, emitter, enforce)
+	allowRacyMutations := config.FileMonitorBoolWithDefault(cfg.AllowRacyMutations, false)
+	handler.SetStrictMutations(enforce && !allowRacyMutations)
+	if enforce {
+		if allowRacyMutations {
+			slog.Warn("seccomp file monitor: racy path-based mutations allowed by configuration")
+		} else {
+			slog.Debug("seccomp file monitor: path-based mutations outside FUSE and fd-bound operations are denied")
+		}
+	}
 	if approvalMgr != nil {
 		handler.SetApprover(&approvalRequesterAdapter{mgr: approvalMgr})
 	}

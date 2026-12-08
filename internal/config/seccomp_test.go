@@ -120,6 +120,20 @@ sandbox:
 	require.False(t, *cfg.Sandbox.Seccomp.FileMonitor.WriteOnlyOpens)
 }
 
+func TestFileMonitorAllowRacyMutationsParses(t *testing.T) {
+	yamlData := []byte(`
+sandbox:
+  seccomp:
+    enabled: true
+    file_monitor:
+      allow_racy_mutations: true
+`)
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal(yamlData, &cfg))
+	require.NotNil(t, cfg.Sandbox.Seccomp.FileMonitor.AllowRacyMutations)
+	require.True(t, *cfg.Sandbox.Seccomp.FileMonitor.AllowRacyMutations)
+}
+
 func TestSeccompConfigDefaults(t *testing.T) {
 	yamlData := `
 sandbox:

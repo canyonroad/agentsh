@@ -57,6 +57,9 @@ type FileRequest struct {
 	// policy check and the syscall (truncate through a symlink). It is denied
 	// when enforcement is active, but still audited in audit-only modes.
 	SymlinkSnapshot bool
+	// RaceFree is true when the syscall operates on an already-resolved file
+	// descriptor rather than a path that can be swapped after the check.
+	RaceFree bool
 }
 
 // FileResult holds the outcome of handling a file syscall.
@@ -74,12 +77,13 @@ func fileResolutionFailureResult(h *FileHandler, syscall int32, fileArgs FileArg
 
 // FileHandler processes file syscall notifications against policy.
 type FileHandler struct {
-	policy      FilePolicyChecker
-	registry    *MountRegistry
-	emitter     Emitter
-	approver    FileApprovalRequester
-	enforce     bool
-	emulateOpen bool // When true, supervisor emulates openat via AddFD
+	policy          FilePolicyChecker
+	registry        *MountRegistry
+	emitter         Emitter
+	approver        FileApprovalRequester
+	enforce         bool
+	emulateOpen     bool // When true, supervisor emulates openat via AddFD
+	strictMutations bool
 }
 
 // NewFileHandler creates a new FileHandler.
@@ -100,6 +104,12 @@ func (h *FileHandler) SetApprover(approver FileApprovalRequester) {
 // SetEmulateOpen enables or disables openat AddFD emulation.
 func (h *FileHandler) SetEmulateOpen(v bool) {
 	h.emulateOpen = v
+}
+
+// SetStrictMutations controls whether enforcing mode rejects mutations whose
+// path cannot be bound to the object that was policy-checked.
+func (h *FileHandler) SetStrictMutations(v bool) {
+	h.strictMutations = v
 }
 
 // EmulateOpen returns whether AddFD emulation is active.
@@ -244,6 +254,16 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 		if !h.enforce {
 			return FileResult{Action: ActionContinue}, h.buildFileEvent(req, dec, false, false)
 		}
+		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}, h.buildFileEvent(req, dec, true, false)
+	}
+
+	// A path-based mutation can be redirected between this check and the
+	// kernel's CONTINUE. Fail closed unless the operation is read-only, already
+	// bound to an fd, or the operator explicitly allows the racy behavior.
+	if h.enforce && h.strictMutations && !req.RaceFree && !isReadOnlyFileOp(req.Syscall, req.Flags) {
+		dec.EffectiveDecision = "deny"
+		dec.Rule = "seccomp-race-free-mutation"
+		dec.Message = "mutating path operations cannot be safely bound to the policy-checked object"
 		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}, h.buildFileEvent(req, dec, true, false)
 	}
 

@@ -764,3 +764,35 @@ func TestFileResolutionFailureResult_Openat2ResolveFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestFileHandler_StrictMutations(t *testing.T) {
+	pol := &mockFilePolicy{}
+	h := NewFileHandler(pol, nil, nil, true)
+	h.SetStrictMutations(true)
+
+	writeOpen := FileRequest{PID: 1, Syscall: int32(unix.SYS_OPENAT), Path: "/tmp/x", Operation: "write", Flags: unix.O_WRONLY}
+	if res, _ := h.Handle(writeOpen); res.Action != ActionDeny {
+		t.Fatalf("racy write open action = %q, want deny", res.Action)
+	}
+	unlink := FileRequest{PID: 1, Syscall: int32(unix.SYS_UNLINKAT), Path: "/tmp/x", Operation: "delete"}
+	if res, _ := h.Handle(unlink); res.Action != ActionDeny {
+		t.Fatalf("racy unlink action = %q, want deny", res.Action)
+	}
+	readOpen := FileRequest{PID: 1, Syscall: int32(unix.SYS_OPENAT), Path: "/tmp/x", Operation: "open", Flags: unix.O_RDONLY}
+	if res, _ := h.Handle(readOpen); res.Action != ActionContinue {
+		t.Fatalf("read-only open action = %q, want continue", res.Action)
+	}
+	fdBound := FileRequest{PID: 1, Syscall: int32(unix.SYS_FTRUNCATE), Path: "/tmp/x", Operation: "write", RaceFree: true}
+	if res, _ := h.Handle(fdBound); res.Action != ActionContinue {
+		t.Fatalf("fd-bound mutation action = %q, want continue", res.Action)
+	}
+}
+
+func TestFileHandler_StrictMutationsDisabledForAuditMode(t *testing.T) {
+	h := NewFileHandler(&mockFilePolicy{}, nil, nil, false)
+	h.SetStrictMutations(true)
+	req := FileRequest{PID: 1, Syscall: int32(unix.SYS_UNLINKAT), Path: "/tmp/x", Operation: "delete"}
+	if res, _ := h.Handle(req); res.Action != ActionContinue {
+		t.Fatalf("audit-only action = %q, want continue", res.Action)
+	}
+}
