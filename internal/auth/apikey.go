@@ -42,7 +42,7 @@ func LoadAPIKeys(keysFile string, headerName string) (*APIKeyAuth, error) {
 		}
 		role := strings.ToLower(strings.TrimSpace(e.Role))
 		if role == "" {
-			role = "admin"
+			role = "agent" // admin/approver must be explicit so a roleless key cannot self-approve
 		}
 		keys[e.Key] = role
 	}
