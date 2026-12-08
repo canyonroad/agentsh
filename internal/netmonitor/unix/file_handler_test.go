@@ -596,51 +596,30 @@ func TestEmulationPath_ReadOnlyOpenat_CaughtByGuard(t *testing.T) {
 	// intercepted by isReadOnlyOpen → CONTINUE (never emulated via AddFD).
 }
 
-func TestEmulationPath_ResolvePathAtFailure_ReadVsWrite(t *testing.T) {
-	// Validates behavior when resolvePathAt fails (e.g., Yama ptrace_scope=1,
-	// server is not an ancestor of the tracee — common in `agentsh wrap` path
-	// because PR_SET_PTRACER does not inherit across fork()).
-	//
-	// When resolution fails, the emulated handler falls back to CONTINUE for
-	// ALL operations. If we can't resolve the path, we can't evaluate policy
-	// either way. Reads are obviously safe; writes are also allowed because
-	// the alternative (denying ALL child-process writes) makes the environment
-	// unusable while providing no real enforcement (reads are equally
-	// unmonitored). Other layers (Landlock, FUSE) handle enforcement when
-	// seccomp path resolution is unavailable.
-
-	t.Run("read_only_flags_fail_open", func(t *testing.T) {
-		// Typical read-only flags from dynamic linker / cat / ls
-		readFlags := []uint32{
-			uint32(unix.O_RDONLY),                    // plain read
-			uint32(unix.O_RDONLY | unix.O_CLOEXEC),   // shared library load
-			uint32(unix.O_RDONLY | unix.O_NONBLOCK),  // nonblocking read
-			uint32(unix.O_RDONLY | unix.O_DIRECTORY), // directory listing
-		}
-		for _, flags := range readFlags {
-			assert.True(t, isReadOnlyOpen(flags),
-				"flags 0x%x should be read-only", flags)
-			// forceContinue is false for these (not O_TMPFILE, emulable flags)
-			assert.False(t, shouldFallbackToContinue(unix.SYS_OPENAT, flags, 0),
-				"flags 0x%x: forceContinue should be false (enters emulation branch)", flags)
-		}
-	})
-
-	t.Run("write_flags_detected", func(t *testing.T) {
-		// Write-flagged opens are correctly classified as non-read-only.
-		// On resolvePathAt failure these also fall back to CONTINUE (not deny),
-		// because the handler can't evaluate policy without a resolved path.
-		writeFlags := []uint32{
-			uint32(unix.O_WRONLY), // write only
-			uint32(unix.O_RDWR),   // read-write
-			uint32(unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC), // truncating write
-			uint32(unix.O_WRONLY | unix.O_APPEND),               // append
-		}
-		for _, flags := range writeFlags {
-			assert.False(t, isReadOnlyOpen(flags),
-				"flags 0x%x should NOT be read-only", flags)
-		}
-	})
+func TestFileResolutionFailureResult(t *testing.T) {
+	tests := []struct {
+		name    string
+		syscall int32
+		flags   uint32
+		enforce bool
+		want    string
+	}{
+		{name: "read-only open continues", syscall: unix.SYS_OPENAT, flags: unix.O_RDONLY, enforce: true, want: ActionContinue},
+		{name: "stat continues", syscall: unix.SYS_STATX, enforce: true, want: ActionContinue},
+		{name: "write open denies", syscall: unix.SYS_OPENAT, flags: unix.O_WRONLY, enforce: true, want: ActionDeny},
+		{name: "unlink denies", syscall: unix.SYS_UNLINKAT, enforce: true, want: ActionDeny},
+		{name: "audit-only write continues", syscall: unix.SYS_OPENAT, flags: unix.O_WRONLY, enforce: false, want: ActionContinue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewFileHandler(nil, nil, nil, tt.enforce)
+			got := fileResolutionFailureResult(h, tt.syscall, tt.flags)
+			assert.Equal(t, tt.want, got.Action)
+			if tt.want == ActionDeny {
+				assert.Equal(t, int32(unix.EACCES), got.Errno)
+			}
+		})
+	}
 }
 
 // A symlink snapshot is denied while enforcing, but audit-only mode keeps its

@@ -512,9 +512,17 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 			path, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
 		}
 		if err != nil {
-			slog.Debug("file handler: failed to resolve path, allowing", "pid", pid, "error", err)
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			if result.Action == ActionDeny {
+				slog.Warn("file handler: path resolution failed for mutating operation, denying", "pid", pid, "error", err, "session_id", sessID)
+				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
+					slog.Error("file handler: deny response failed", "pid", pid, "error", err)
+				}
+			} else {
+				slog.Debug("file handler: path resolution failed for read-only operation, continuing", "pid", pid, "error", err)
+				if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+					slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
+				}
 			}
 			return
 		}
@@ -528,8 +536,13 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 			p2, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
 		}
 		if err != nil {
-			slog.Debug("file handler: failed to resolve second path, allowing", "pid", pid, "error", err)
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			if result.Action == ActionDeny {
+				slog.Warn("file handler: second path resolution failed for mutating operation, denying", "pid", pid, "error", err, "session_id", sessID)
+				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
+					slog.Error("file handler: deny response failed", "pid", pid, "error", err)
+				}
+			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 				slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
 			}
 			return
@@ -667,15 +680,19 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			path, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
 		}
 		if err != nil {
-			if !isReadOnlyFileOp(args.Nr, fileArgs.Flags) {
-				slog.Warn("emulated file handler: path resolution failed for write, file policy not enforced",
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			if result.Action == ActionDeny {
+				slog.Warn("emulated file handler: path resolution failed for mutating operation, denying",
 					"pid", pid, "error", err, "session_id", sessID)
+				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
+					slog.Error("emulated file handler: deny response failed", "pid", pid, "error", err)
+				}
 			} else {
-				slog.Debug("emulated file handler: path resolution failed for read, falling back to CONTINUE",
+				slog.Debug("emulated file handler: path resolution failed for read-only operation, continuing",
 					"pid", pid, "error", err)
-			}
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
-				slog.Debug("emulated file handler: continue response failed", "pid", pid, "error", err)
+				if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+					slog.Debug("emulated file handler: continue response failed", "pid", pid, "error", err)
+				}
 			}
 			return
 		}
@@ -690,9 +707,14 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			p2, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
 		}
 		if err != nil {
-			slog.Warn("emulated file handler: second path resolution failed for mutating op, file policy not enforced",
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			slog.Warn("emulated file handler: second path resolution failed for mutating operation, denying",
 				"pid", pid, "error", err, "syscall", args.Nr, "session_id", sessID)
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			if result.Action == ActionDeny {
+				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
+					slog.Error("emulated file handler: deny response failed", "pid", pid, "error", err)
+				}
+			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 				slog.Debug("emulated file handler: continue response failed", "pid", pid, "error", err)
 			}
 			return
