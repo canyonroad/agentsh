@@ -52,6 +52,56 @@ func TestPolicyValidateCommandRuleSelectors(t *testing.T) {
 	}
 }
 
+func TestLoadCommandRuleArgsPatternsOnly(t *testing.T) {
+	p, err := LoadFromBytes([]byte(`
+version: 1
+name: args-only
+command_rules:
+  - name: allow-safe-args
+    args_patterns: ['^--safe$']
+    decision: allow
+`))
+	if err != nil {
+		t.Fatalf("LoadFromBytes: %v", err)
+	}
+	engine, err := NewEngine(p, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		command string
+		args    []string
+		want    string
+	}{
+		{"first-tool", []string{"--safe"}, "allow"},
+		{"second-tool", []string{"--safe"}, "allow"},
+		{"first-tool", []string{"--unsafe"}, "deny"},
+		{"--safe", nil, "deny"},
+	} {
+		for name, dec := range map[string]Decision{
+			"command": engine.CheckCommand(tt.command, tt.args),
+			"execve":  engine.CheckExecve(tt.command, tt.args, 1),
+		} {
+			if string(dec.EffectiveDecision) != tt.want {
+				t.Errorf("%s(%q, %q) = %s, want %s", name, tt.command, tt.args, dec.EffectiveDecision, tt.want)
+			}
+		}
+	}
+}
+
+func TestLoadRejectsEmptyCommandRule(t *testing.T) {
+	_, err := LoadFromBytes([]byte(`
+version: 1
+name: empty-selector
+command_rules:
+  - name: allow-all
+    decision: allow
+`))
+	if err == nil {
+		t.Fatal("LoadFromBytes accepted a command rule without selectors")
+	}
+}
+
 func TestDurationUnmarshal(t *testing.T) {
 	var d duration
 	if err := d.UnmarshalYAML(scalarNode("2s")); err != nil {

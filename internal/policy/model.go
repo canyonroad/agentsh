@@ -503,8 +503,8 @@ func (p Policy) Validate() error {
 				break
 			}
 		}
-		if !hasCommandSelector && r.Context.MinDepth <= 0 && r.Context.MaxDepth < 0 {
-			return fmt.Errorf("command_rules[%d]: commands or a restrictive context is required", i)
+		if !hasCommandSelector && len(r.ArgsPatterns) == 0 && r.Context.MinDepth <= 0 && r.Context.MaxDepth < 0 {
+			return fmt.Errorf("command_rules[%d]: commands, args_patterns or a restrictive context is required", i)
 		}
 	}
 
