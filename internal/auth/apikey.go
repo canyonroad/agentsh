@@ -42,7 +42,7 @@ func LoadAPIKeys(keysFile string, headerName string) (*APIKeyAuth, error) {
 		}
 		role := strings.ToLower(strings.TrimSpace(e.Role))
 		if role == "" {
-			role = "admin"
+			role = "agent"
 		}
 		keys[e.Key] = role
 	}

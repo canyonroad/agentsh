@@ -420,3 +420,56 @@ func TestHybridAuthModeNeitherSucceeds(t *testing.T) {
 		t.Fatalf("expected 401 for invalid OIDC token in hybrid mode, got %d", rr2.Code)
 	}
 }
+
+func TestAPIKeyWithoutRoleDefaultsToAgent(t *testing.T) {
+	dir := t.TempDir()
+	keysPath := filepath.Join(dir, "keys.yaml")
+	if err := os.WriteFile(keysPath, []byte(`
+- id: default-role
+  key: sk-default
+- id: admin
+  key: sk-admin
+  role: admin
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{}
+	cfg.Auth.Type = "api_key"
+	cfg.Auth.APIKey.KeysFile = keysPath
+	cfg.Auth.APIKey.HeaderName = "X-API-Key"
+	cfg.Health.Path = "/health"
+	cfg.Health.ReadinessPath = "/ready"
+	cfg.Metrics.Enabled = false
+
+	apiKeyAuth, err := auth.LoadAPIKeys(keysPath, "X-API-Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := session.NewManager(10)
+	engine, err := policy.NewEngine(&policy.Policy{Version: 1, Name: "test"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, sessions, composite.New(nil, nil), engine, events.NewBroker(), apiKeyAuth, nil, nil, metrics.New(), nil, nil, nil)
+	h := app.Router()
+
+	for _, path := range []string{"/api/v1/approvals", "/api/v1/policies"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", "sk-default")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("GET %s with omitted role: expected 403, got %d", path, rr.Code)
+		}
+
+		reqAdmin := httptest.NewRequest(http.MethodGet, path, nil)
+		reqAdmin.Header.Set("X-API-Key", "sk-admin")
+		rrAdmin := httptest.NewRecorder()
+		h.ServeHTTP(rrAdmin, reqAdmin)
+		if rrAdmin.Code == http.StatusUnauthorized || rrAdmin.Code == http.StatusForbidden {
+			t.Fatalf("GET %s with explicit admin role: expected non-401/403, got %d", path, rrAdmin.Code)
+		}
+	}
+}
