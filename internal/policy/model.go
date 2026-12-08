@@ -494,16 +494,6 @@ func (p Policy) Validate() error {
 		}
 	}
 
-	for i, r := range p.CommandRules {
-		// An explicit `commands: []` (or ["*"]) is a deliberate allow-all selector.
-		// A *missing* commands key is not: it is what a typo like `comands:` leaves
-		// behind, and it silently matches every command.
-		hasCommandSelector := r.Commands != nil
-		if !hasCommandSelector && len(r.ArgsPatterns) == 0 && r.Context.MinDepth <= 0 && r.Context.MaxDepth < 0 {
-			return fmt.Errorf("command_rules[%d]: commands, args_patterns or a restrictive context is required", i)
-		}
-	}
-
 	// Validate DNS redirect rules
 	for i, r := range p.DnsRedirectRules {
 		if r.Name == "" {

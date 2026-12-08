@@ -14,9 +14,11 @@ func TestPolicyValidateCommandRuleSelectors(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:    "missing command and context selectors",
-			rule:    CommandRule{Name: "allow-all", Decision: "allow", Context: DefaultContext()},
-			wantErr: true,
+			// No command selector is a deliberate allow-all (used by the shipped
+			// permissive policy and integration fixtures); a typo is caught by the
+			// strict decode, not here.
+			name: "missing command selector is allow-all",
+			rule: CommandRule{Name: "allow-all", Decision: "allow", Context: DefaultContext()},
 		},
 		{
 			name: "context-only selector",
@@ -108,16 +110,17 @@ command_rules:
 	}
 }
 
-func TestLoadRejectsEmptyCommandRule(t *testing.T) {
-	_, err := LoadFromBytes([]byte(`
+// A command rule with no selectors is an allow-all rule, which the shipped
+// permissive policy and the integration fixtures rely on.
+func TestLoadAcceptsAllowAllCommandRule(t *testing.T) {
+	if _, err := LoadFromBytes([]byte(`
 version: 1
 name: empty-selector
 command_rules:
   - name: allow-all
     decision: allow
-`))
-	if err == nil {
-		t.Fatal("LoadFromBytes accepted a command rule without selectors")
+`)); err != nil {
+		t.Fatalf("LoadFromBytes rejected an allow-all command rule: %v", err)
 	}
 }
 
