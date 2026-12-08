@@ -674,3 +674,23 @@ func TestSessionCleanup_ClosesDBProxy(t *testing.T) {
 		t.Fatalf("DBProxySocketDir after cleanup = %q, want empty", got)
 	}
 }
+
+func TestSessionShimTokenIsStableAndVerifiable(t *testing.T) {
+	s := &Session{}
+	first := s.ShimToken()
+	if len(first) < 32 {
+		t.Fatalf("ShimToken length = %d, want at least 32", len(first))
+	}
+	if got := s.ShimToken(); got != first {
+		t.Fatalf("ShimToken changed between calls: %q != %q", got, first)
+	}
+	if !s.VerifyShimToken(first) {
+		t.Fatal("VerifyShimToken rejected the issued token")
+	}
+	if s.VerifyShimToken("wrong") {
+		t.Fatal("VerifyShimToken accepted a wrong token")
+	}
+	if s.VerifyShimToken("") {
+		t.Fatal("VerifyShimToken accepted an empty token")
+	}
+}

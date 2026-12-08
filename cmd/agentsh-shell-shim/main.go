@@ -159,12 +159,14 @@ func main() {
 	// We try .real first (for proper shim installations) but fall back to the system
 	// shell via PATH for containers/environments where .real doesn't exist.
 	inSession := strings.TrimSpace(os.Getenv("AGENTSH_IN_SESSION"))
+	inSessionToken := strings.TrimSpace(os.Getenv("AGENTSH_IN_SESSION_TOKEN"))
+	sessionID := strings.TrimSpace(os.Getenv("AGENTSH_SESSION_ID"))
 	seccompFilters := 0
 	if inSession == "1" {
 		seccompFilters = kernelinstall.SeccompFilterCount()
 	}
-	debugLog("recursion check: AGENTSH_IN_SESSION=%q Seccomp_filters=%d", inSession, seccompFilters)
-	if inSessionMarkerEarned(inSession, seccompFilters) {
+	debugLog("recursion check: AGENTSH_IN_SESSION=%q session=%q Seccomp_filters=%d", inSession, sessionID, seccompFilters)
+	if inSessionCredentialValid(inSession, inSessionToken, sessionID, verifyInSessionSession) {
 		inSessShell, inSessErr := resolveRealShell(shellName)
 		if inSessErr != nil {
 			// Fall back to looking up the shell in PATH (skipping ourselves)
@@ -176,12 +178,12 @@ func main() {
 				)
 			}
 		}
-		debugLog("recursion guard: inherited filter confirmed, executing real shell %s", inSessShell)
+		debugLog("recursion guard: session credential verified, executing real shell %s", inSessShell)
 		runAndExit(inSessShell, argv0, os.Args[1:], os.Environ())
 		return
 	}
 	if inSession == "1" {
-		debugLog("recursion guard: marker ignored without an inherited filter; routing through agentsh exec")
+		debugLog("recursion guard: session credential not verified; routing through agentsh exec")
 	}
 
 	// Non-bypass paths (non-interactive, ready-gate, and the full agentsh exec
@@ -336,10 +338,6 @@ func main() {
 	// process. Running as a child keeps the shim's pipes alive and the parent
 	// process visible to the toolbox until all output is written.
 	runAndExit(agentshBin, "", args[1:], os.Environ())
-}
-
-func inSessionMarkerEarned(marker string, seccompFilters int) bool {
-	return marker == "1" && seccompFilters > 0
 }
 
 // isMCPCommand checks if the command being executed is an MCP server.

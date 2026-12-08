@@ -747,6 +747,10 @@ func buildPolicyEnv(pol policy.ResolvedEnvPolicy, hostEnv []string, s *session.S
 	}
 
 	add["AGENTSH_IN_SESSION"] = "1"
+	if s != nil {
+		add["AGENTSH_SESSION_ID"] = s.ID
+		add["AGENTSH_IN_SESSION_TOKEN"] = s.ShimToken()
+	}
 
 	baseSlice := mapToEnvSlice(minimal)
 	return policy.BuildEnv(pol, baseSlice, add)

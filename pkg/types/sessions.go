@@ -169,14 +169,17 @@ type EnvPolicyWire struct {
 // server that knows nothing about Mode==shim still returns its standard
 // populated response, which the caller installs from.
 type WrapInitResponse struct {
-	PtraceMode            bool              `json:"ptrace_mode,omitempty"`
-	SafeToBypassShellShim bool              `json:"safe_to_bypass_shell_shim"`
-	WrapperBinary         string            `json:"wrapper_binary"`
-	StubBinary            string            `json:"stub_binary,omitempty"`
-	SeccompConfig         string            `json:"seccomp_config"`
-	NotifySocket          string            `json:"notify_socket"`
-	SignalSocket          string            `json:"signal_socket,omitempty"`
-	WrapperEnv            map[string]string `json:"wrapper_env"`
+	PtraceMode            bool `json:"ptrace_mode,omitempty"`
+	SafeToBypassShellShim bool `json:"safe_to_bypass_shell_shim"`
+	// ShimToken is a per-session credential the shell shim verifies before
+	// honoring AGENTSH_IN_SESSION. It is only used when the bypass is safe.
+	ShimToken     string            `json:"shim_token,omitempty"`
+	WrapperBinary string            `json:"wrapper_binary"`
+	StubBinary    string            `json:"stub_binary,omitempty"`
+	SeccompConfig string            `json:"seccomp_config"`
+	NotifySocket  string            `json:"notify_socket"`
+	SignalSocket  string            `json:"signal_socket,omitempty"`
+	WrapperEnv    map[string]string `json:"wrapper_env"`
 	// EnvInject carries operator-configured sandbox.env_inject values for the
 	// client (shell shim / CLI wrap) to overlay onto the executed command's
 	// environment. On the client-spawned wrap path the server does not build

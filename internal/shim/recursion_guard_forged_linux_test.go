@@ -9,22 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/agentsh/agentsh/internal/shim/kernelinstall"
 )
 
-// TestShellShim_RecursionGuardRejectsForgedMarkerWithoutFilter covers the
-// forged-marker case: AGENTSH_IN_SESSION=1 alone must not be treated as proof of
-// enforcement. With no inherited seccomp filter the shim must route through the
-// normal enforcement path instead of short-circuiting to the real shell.
-//
-// Seccomp filters are inherited and persist for the life of the process, so this
-// must run before any test that installs one; it skips if one is already present.
-func TestShellShim_RecursionGuardRejectsForgedMarkerWithoutFilter(t *testing.T) {
-	if n := kernelinstall.SeccompFilterCount(); n > 0 {
-		t.Skipf("process already inherits %d seccomp filter(s); cannot test the filter-free case", n)
-	}
-
+// TestShellShim_RecursionGuardRejectsForgedCredential covers the forged-marker
+// case: AGENTSH_IN_SESSION plus a token that the session's server does not
+// recognize must not short-circuit to the real shell.
+func TestShellShim_RecursionGuardRejectsForgedCredential(t *testing.T) {
 	repoRoot := repoRootOrSkip(t)
 	tmp := t.TempDir()
 
@@ -38,19 +28,27 @@ func TestShellShim_RecursionGuardRejectsForgedMarkerWithoutFilter(t *testing.T) 
 	shimPath := filepath.Join(binDir, "sh")
 	copyFile(t, shimBin, shimPath, 0o755)
 
+	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-c", "echo FORGED_MARKER_RAN")
 	cmd.Env = append(os.Environ(),
 		"AGENTSH_IN_SESSION=1",
+		"AGENTSH_SESSION_ID=sess-recursion",
+		"AGENTSH_IN_SESSION_TOKEN=forged",
+		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
+		"AGENTSH_SHIM_FORCE=1",
 		"AGENTSH_SHIM_DEBUG=1",
 	)
 	out, _ := cmd.CombinedOutput()
 	got := string(out)
 
-	if strings.Contains(got, "inherited filter confirmed") {
-		t.Fatalf("forged marker with no inherited filter was honoured: %q", got)
+	if strings.Contains(got, "session credential verified") {
+		t.Fatalf("forged credential was honored: %q", got)
 	}
-	if !strings.Contains(got, "marker ignored without an inherited filter") {
-		t.Fatalf("expected the forged marker to be ignored, got %q", got)
+	if !strings.Contains(got, "session credential not verified") {
+		t.Fatalf("expected the forged credential to be rejected, got %q", got)
+	}
+	if strings.Contains(got, "\nFORGED_MARKER_RAN\n") {
+		t.Fatalf("forged marker reached the real shell despite forced enforcement: %q", got)
 	}
 }
