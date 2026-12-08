@@ -51,7 +51,15 @@ func (s *streamingResponseWriter) WriteHeader(statusCode int) {
 
 func (s *streamingResponseWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	s.buf.Write(p)
+	// The buffer only feeds logging, so truncate it at the cap instead of
+	// letting an unbounded SSE stream grow it without limit.
+	if room := int64(maxBufferedBodyBytes) - int64(s.buf.Len()); room > 0 {
+		buffered := p
+		if int64(len(buffered)) > room {
+			buffered = buffered[:room]
+		}
+		s.buf.Write(buffered)
+	}
 	s.written = true
 	s.mu.Unlock()
 
@@ -87,12 +95,12 @@ type sseProxyTransport struct {
 	// Optional MCP interception fields. When registry and policy are both
 	// non-nil, SSE streams are processed through an SSEInterceptor instead
 	// of io.Copy, enabling real-time tool call blocking.
-	registry  *mcpregistry.Registry
-	policy    *mcpinspect.PolicyEvaluator
-	analyzer  *mcpinspect.SessionAnalyzer
-	dialect   Dialect
-	sessionID string
-	requestID string
+	registry      *mcpregistry.Registry
+	policy        *mcpinspect.PolicyEvaluator
+	analyzer      *mcpinspect.SessionAnalyzer
+	dialect       Dialect
+	sessionID     string
+	requestID     string
 	onEvent       func(mcpinspect.MCPToolCallInterceptedEvent)
 	logger        *slog.Logger
 	rateLimiter   *mcpinspect.RateLimiterRegistry

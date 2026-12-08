@@ -392,6 +392,52 @@ func TestServeDeclaredService_PreservesEscapedPath(t *testing.T) {
 	}
 }
 
+// TestServeDeclaredService_RequestBodyOverLimitReturns413 pins the #468 cap
+// on the declared-service path: an over-limit request body is refused with
+// 413 instead of being buffered whole.
+func TestServeDeclaredService_RequestBodyOverLimitReturns413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("upstream reached with an over-limit request body")
+	}))
+	defer upstream.Close()
+
+	p := newTestProxyWithHTTPService(t, upstream.URL, []policy.HTTPServiceRule{
+		{Name: "post-issues", Methods: []string{"POST"}, Paths: []string{"/repos/*/*/issues"}, Decision: "allow"},
+	})
+
+	body := bytes.NewReader(bytes.Repeat([]byte("a"), maxBufferedBodyBytes+1))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/svc/github/repos/anthropics/claude-code/issues", body)
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, req)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d; body=%q", w.Code, http.StatusRequestEntityTooLarge, w.Body.String())
+	}
+}
+
+// TestServeDeclaredService_UpstreamResponseOverLimitReturns502 pins the #468
+// cap on the response side: an over-limit upstream body yields 502 instead of
+// an unbounded read.
+func TestServeDeclaredService_UpstreamResponseOverLimitReturns502(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bytes.Repeat([]byte("x"), maxBufferedBodyBytes+1))
+	}))
+	defer upstream.Close()
+
+	p := newTestProxyWithHTTPService(t, upstream.URL, []policy.HTTPServiceRule{
+		{Name: "get-issues", Methods: []string{"GET"}, Paths: []string{"/repos/*/*/issues"}, Decision: "allow"},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/svc/github/repos/anthropics/claude-code/issues", nil)
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d; body=%q", w.Code, http.StatusBadGateway, w.Body.String())
+	}
+}
+
 // TestServeDeclaredService_StripsConnectionNominatedRequestHeaders pins down
 // that headers listed in the client's Connection header are dropped before
 // forwarding upstream, in addition to the fixed hop-by-hop set.
