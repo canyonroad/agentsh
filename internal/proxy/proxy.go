@@ -473,10 +473,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sseTransport := newSSEProxyTransport(
 		http.DefaultTransport,
 		w,
-		func(resp *http.Response, body []byte) {
-			// Log the response. MCP interception is handled inline by the
-			// SSEInterceptor (if configured), so this callback only logs.
-			p.logResponseDirect(requestID, sessionID, dialect, resp, body, startTime)
+		dialect,
+		func(resp *http.Response, body []byte, usage Usage) {
+			// Usage is extracted from the full stream, not the capped log body.
+			p.logResponseWithUsage(requestID, sessionID, resp, body, startTime, usage)
 		},
 	)
 
@@ -626,7 +626,7 @@ func (p *Proxy) logResponse(requestID, sessionID string, dialect Dialect, resp *
 	p.logResponseDirect(requestID, sessionID, dialect, resp, respBody, startTime)
 }
 
-// logResponseDirect logs a response with a pre-read body (used for SSE streams).
+// logResponseDirect extracts usage and logs a fully buffered response.
 func (p *Proxy) logResponseDirect(requestID, sessionID string, dialect Dialect, resp *http.Response, respBody []byte, startTime time.Time) {
 	// Extract token usage from the response.
 	// Use Content-Type to detect SSE streams rather than body prefix heuristics.
@@ -636,7 +636,10 @@ func (p *Proxy) logResponseDirect(requestID, sessionID string, dialect Dialect, 
 	} else {
 		usage = ExtractUsage(respBody, dialect)
 	}
+	p.logResponseWithUsage(requestID, sessionID, resp, respBody, startTime, usage)
+}
 
+func (p *Proxy) logResponseWithUsage(requestID, sessionID string, resp *http.Response, respBody []byte, startTime time.Time, usage Usage) {
 	// Consume tokens from the TPM budget for rate limiting.
 	// When TPM is enabled but usage is absent/unparseable, apply a
 	// conservative fallback charge to prevent fail-open bypass.

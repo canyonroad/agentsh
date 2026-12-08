@@ -167,7 +167,8 @@ func TestSSEProxyTransport_SSEResponse(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackResp = resp
 			callbackBody = body
 		},
@@ -222,7 +223,8 @@ func TestSSEProxyTransport_NonSSEResponse(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackCalled = true
 		},
 	)
@@ -291,6 +293,7 @@ func TestSSEProxyTransport_StreamingBehavior(t *testing.T) {
 		transport := newSSEProxyTransport(
 			http.DefaultTransport,
 			pipeWriter,
+			DialectAnthropic,
 			nil,
 		)
 
@@ -362,7 +365,8 @@ func TestSSEProxyTransport_LargeStream(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackBody = body
 		},
 	)
@@ -433,7 +437,8 @@ func TestSSEProxyTransport_WithInterceptor(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackBody = body
 		},
 	)

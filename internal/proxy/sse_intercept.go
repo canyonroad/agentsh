@@ -43,6 +43,8 @@ type SSEInterceptor struct {
 	// Bounded output prefix returned to the caller for logging.
 	buf bytes.Buffer
 
+	usageExtractor sseUsageExtractor
+
 	// clientErr tracks the first write error to the client, used to abort early.
 	clientErr error
 }
@@ -79,6 +81,7 @@ func NewSSEInterceptor(
 		logger:         logger,
 		rateLimiter:    rateLimiter,
 		versionPinCfg:  versionPinCfg,
+		usageExtractor: sseUsageExtractor{dialect: dialect},
 		blockedIndices: make(map[int]bool),
 		openAIChoices:  make(map[int]*openAIChoiceTracking),
 	}
@@ -117,6 +120,7 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 		}
 
 		line := scanner.Text()
+		s.usageExtractor.addLine([]byte(line))
 
 		var outputLines []string
 
@@ -193,6 +197,7 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 		)
 	}
 
+	s.usageExtractor.finish()
 	return s.buf.Bytes()
 }
 
@@ -201,13 +206,15 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 func (s *SSEInterceptor) processAnthropicEvent(originalLine, data string) []string {
 	// Parse the event type.
 	var evt struct {
-		Type  string `json:"type"`
-		Index int    `json:"index"`
+		sseEvent
+		Index int `json:"index"`
 	}
 	if err := json.Unmarshal([]byte(data), &evt); err != nil {
 		// Can't parse — pass through.
 		return []string{originalLine}
 	}
+	s.usageExtractor.anthropic = evt.sseEvent
+	s.usageExtractor.parsed = true
 
 	switch evt.Type {
 	case "content_block_start":
@@ -518,6 +525,9 @@ func (s *SSEInterceptor) processOpenAIEvent(originalLine string) []string {
 		return []string{originalLine}
 	}
 
+	s.usageExtractor.openAI = chunk.openAISSEChunk
+	s.usageExtractor.parsed = true
+
 	if len(chunk.Choices) == 0 {
 		return []string{originalLine}
 	}
@@ -582,6 +592,7 @@ func (s *SSEInterceptor) processOpenAIEvent(originalLine string) []string {
 
 // openAIChunk is the minimal structure we need to parse and rewrite OpenAI SSE chunks.
 type openAIChunk struct {
+	openAISSEChunk
 	ID      string              `json:"id"`
 	Object  string              `json:"object"`
 	Choices []openAIChunkChoice `json:"choices"`

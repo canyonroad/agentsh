@@ -144,43 +144,25 @@ func isNonNegativeInt(raw json.RawMessage) bool {
 // Anthropic SSE streams embed usage in message_start (input_tokens) and
 // message_delta (output_tokens) events.
 type sseEvent struct {
-	Type    string `json:"type"`
-	Message struct {
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	} `json:"message"`
-	Usage struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	Type    string          `json:"type"`
+	Message json.RawMessage `json:"message"`
+	Usage   json.RawMessage `json:"usage"`
 }
 
 // openAISSEChunk represents the final chunk in an OpenAI SSE stream that
-// contains aggregated usage.
+// contains aggregated usage. Raw usage keeps malformed accounting fields from
+// preventing MCP policy evaluation in chunks that also contain tool calls.
 type openAISSEChunk struct {
-	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage json.RawMessage `json:"usage,omitempty"`
 }
 
 // ExtractSSEUsage extracts token usage from an SSE event stream body.
 // It scans each "data:" line for usage information.
 func ExtractSSEUsage(body []byte, dialect Dialect) Usage {
-	if len(body) == 0 {
-		return Usage{}
-	}
-
-	switch dialect {
-	case DialectAnthropic:
-		return extractAnthropicSSEUsage(body)
-	case DialectOpenAI:
-		return extractOpenAISSEUsage(body)
-	default:
-		return Usage{}
-	}
+	extractor := sseUsageExtractor{dialect: dialect}
+	_, _ = extractor.Write(body)
+	extractor.finish()
+	return extractor.usage
 }
 
 // extractSSEDataPayload extracts the JSON payload from an SSE data line.
@@ -197,91 +179,163 @@ func extractSSEDataPayload(line []byte) []byte {
 	return nil
 }
 
-// parseSSEEvents splits an SSE body into individual event data payloads.
-// Per the SSE spec, an event's data may span multiple "data:" lines; these
-// are concatenated (with newlines) until a blank line terminates the event.
-// Returns only events that had at least one data line.
-func parseSSEEvents(body []byte) [][]byte {
-	var events [][]byte
-	var dataBuf []byte
-	hasData := false
+// sseUsageExtractor keeps only the current event, independently of log capture.
+// Interception supplies already-decoded single-line events; multiline events
+// and unintercepted streams use the same framing and usage aggregation.
+// shortcut: individual events over 32 MiB lose usage; upgrade when providers emit larger events.
+type sseUsageExtractor struct {
+	dialect Dialect
+	usage   Usage
+	line    []byte
+	data    []byte
 
-	for _, line := range bytes.Split(body, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		if len(line) == 0 {
-			// Blank line = event boundary.
-			if hasData {
-				events = append(events, dataBuf)
-				dataBuf = nil
-				hasData = false
-			}
-			continue
-		}
-		if payload := extractSSEDataPayload(line); payload != nil {
-			if hasData {
-				dataBuf = append(dataBuf, '\n')
-			}
-			dataBuf = append(dataBuf, payload...)
-			hasData = true
-		}
-		// Other fields (event:, id:, retry:, comments) are ignored.
-	}
-	// Flush trailing event if body doesn't end with a blank line.
-	if hasData {
-		events = append(events, dataBuf)
-	}
-	return events
+	dataLines    int
+	discardLine  bool
+	discardEvent bool
+	parsed       bool
+	anthropic    sseEvent
+	openAI       openAISSEChunk
 }
 
-// extractAnthropicSSEUsage scans SSE events for Anthropic usage.
-// input_tokens comes from message_start. output_tokens comes from
-// message_delta — Anthropic delta usage is cumulative, so we take the
-// latest (highest) value rather than summing.
-func extractAnthropicSSEUsage(body []byte) Usage {
-	var total Usage
-	for _, data := range parseSSEEvents(body) {
+func (s *sseUsageExtractor) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		fragment, rest, complete := bytes.Cut(p, []byte("\n"))
+		if !s.discardLine {
+			if len(s.line)+len(fragment) > maxBufferedBodyBytes {
+				s.discardLine = true
+				s.discardEvent = true
+				s.line = s.line[:0]
+			} else {
+				s.line = append(s.line, fragment...)
+			}
+		}
+		if !complete {
+			break
+		}
+		if !s.discardLine {
+			s.addLine(s.line)
+		}
+		s.line = s.line[:0]
+		s.discardLine = false
+		p = rest
+	}
+	return n, nil
+}
+
+func (s *sseUsageExtractor) addLine(line []byte) {
+	line = bytes.TrimRight(line, "\r")
+	if len(line) == 0 {
+		s.flushEvent()
+		return
+	}
+	if s.discardEvent {
+		return
+	}
+	if payload := extractSSEDataPayload(line); payload != nil {
+		// Bound individual events too, so a missing separator cannot grow memory.
+		size := len(s.data) + len(payload)
+		if s.dataLines > 0 {
+			size++
+		}
+		if size > maxBufferedBodyBytes {
+			s.discardEvent = true
+			s.data = s.data[:0]
+			return
+		}
+		if s.dataLines > 0 {
+			s.data = append(s.data, '\n')
+		}
+		s.data = append(s.data, payload...)
+		s.dataLines++
+	}
+}
+
+func (s *sseUsageExtractor) flushEvent() {
+	if s.dataLines > 0 && !s.discardEvent {
+		if s.parsed && s.dataLines == 1 {
+			switch s.dialect {
+			case DialectAnthropic:
+				s.usage.addAnthropicSSEEvent(s.anthropic)
+			case DialectOpenAI:
+				s.usage.addOpenAISSEChunk(s.openAI, s.data)
+			}
+		} else {
+			s.usage.addSSEEvent(s.data, s.dialect)
+		}
+	}
+	s.data = s.data[:0]
+	s.dataLines = 0
+	s.parsed = false
+	s.discardEvent = false
+}
+
+func (s *sseUsageExtractor) finish() {
+	if len(s.line) > 0 && !s.discardLine {
+		s.addLine(s.line)
+	}
+	s.line = s.line[:0]
+	s.flushEvent()
+}
+
+func (total *Usage) addSSEEvent(data []byte, dialect Dialect) {
+	switch dialect {
+	case DialectAnthropic:
 		var ev sseEvent
-		if err := json.Unmarshal(data, &ev); err != nil {
-			continue
+		if json.Unmarshal(data, &ev) == nil {
+			total.addAnthropicSSEEvent(ev)
 		}
-		switch ev.Type {
-		case "message_start":
-			total.InputTokens += ev.Message.Usage.InputTokens
-			total.OutputTokens += ev.Message.Usage.OutputTokens
-			total.HasUsage = true
-		case "message_delta":
-			// Delta usage is cumulative — take the latest value.
-			if ev.Usage.OutputTokens > total.OutputTokens {
-				total.OutputTokens = ev.Usage.OutputTokens
-			}
-			if ev.Usage.InputTokens > total.InputTokens {
-				total.InputTokens = ev.Usage.InputTokens
-			}
-			total.HasUsage = true
+	case DialectOpenAI:
+		var chunk openAISSEChunk
+		if json.Unmarshal(data, &chunk) == nil {
+			total.addOpenAISSEChunk(chunk, data)
 		}
 	}
-	return total
 }
 
-// extractOpenAISSEUsage scans SSE events for OpenAI usage in the final chunk.
-func extractOpenAISSEUsage(body []byte) Usage {
-	var total Usage
-	for _, data := range parseSSEEvents(body) {
-		if bytes.Equal(data, []byte("[DONE]")) {
-			continue
-		}
-		var chunk openAISSEChunk
-		if err := json.Unmarshal(data, &chunk); err != nil {
-			continue
-		}
-		if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
-			total.InputTokens = chunk.Usage.PromptTokens
-			total.OutputTokens = chunk.Usage.CompletionTokens
-			total.HasUsage = true
-		} else if !total.HasUsage && usageHasTokenFields(data, DialectOpenAI) {
-			// Usage object present with zero tokens — still counts as HasUsage.
-			total.HasUsage = true
-		}
+// Anthropic delta usage is cumulative, not additive.
+func (total *Usage) addAnthropicSSEEvent(ev sseEvent) {
+	var usage struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
 	}
-	return total
+	switch ev.Type {
+	case "message_start":
+		var message anthropicUsage
+		if len(ev.Message) > 0 && json.Unmarshal(ev.Message, &message) != nil {
+			return
+		}
+		total.InputTokens += message.Usage.InputTokens
+		total.OutputTokens += message.Usage.OutputTokens
+		total.HasUsage = true
+	case "message_delta":
+		if len(ev.Usage) > 0 && json.Unmarshal(ev.Usage, &usage) != nil {
+			return
+		}
+		if usage.OutputTokens > total.OutputTokens {
+			total.OutputTokens = usage.OutputTokens
+		}
+		if usage.InputTokens > total.InputTokens {
+			total.InputTokens = usage.InputTokens
+		}
+		total.HasUsage = true
+	}
+}
+
+func (total *Usage) addOpenAISSEChunk(chunk openAISSEChunk, data []byte) {
+	var usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	}
+	if json.Unmarshal(chunk.Usage, &usage) != nil {
+		return
+	}
+	if usage.PromptTokens > 0 || usage.CompletionTokens > 0 {
+		total.InputTokens = usage.PromptTokens
+		total.OutputTokens = usage.CompletionTokens
+		total.HasUsage = true
+	} else if !total.HasUsage && usageHasTokenFields(data, DialectOpenAI) {
+		// Usage object present with zero tokens still counts as HasUsage.
+		total.HasUsage = true
+	}
 }

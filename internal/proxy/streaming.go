@@ -91,7 +91,7 @@ func (s *streamingResponseWriter) Status() int {
 type sseProxyTransport struct {
 	base       http.RoundTripper
 	w          http.ResponseWriter
-	onComplete func(resp *http.Response, body []byte)
+	onComplete func(resp *http.Response, body []byte, usage Usage)
 	// Optional MCP interception fields. When registry and policy are both
 	// non-nil, SSE streams are processed through an SSEInterceptor instead
 	// of io.Copy, enabling real-time tool call blocking.
@@ -107,7 +107,7 @@ type sseProxyTransport struct {
 	versionPinCfg *config.MCPVersionPinningConfig
 }
 
-func newSSEProxyTransport(base http.RoundTripper, w http.ResponseWriter, onComplete func(resp *http.Response, body []byte)) *sseProxyTransport {
+func newSSEProxyTransport(base http.RoundTripper, w http.ResponseWriter, dialect Dialect, onComplete func(resp *http.Response, body []byte, usage Usage)) *sseProxyTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
@@ -115,6 +115,7 @@ func newSSEProxyTransport(base http.RoundTripper, w http.ResponseWriter, onCompl
 		base:       base,
 		w:          w,
 		onComplete: onComplete,
+		dialect:    dialect,
 	}
 }
 
@@ -170,6 +171,7 @@ func (t *sseProxyTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 		// Stream body to client — with MCP interception if configured
 		var bufferedBody []byte
+		var usage Usage
 		if t.registry != nil && (t.policy != nil || t.rateLimiter != nil || t.versionPinCfg != nil) {
 			interceptor := NewSSEInterceptor(
 				t.registry, t.policy, t.dialect,
@@ -177,13 +179,17 @@ func (t *sseProxyTransport) RoundTrip(req *http.Request) (*http.Response, error)
 				t.analyzer, t.rateLimiter, t.versionPinCfg,
 			)
 			bufferedBody = interceptor.Stream(resp.Body, sw)
+			usage = interceptor.usageExtractor.usage
 		} else {
-			// Fast path: no MCP policy — direct io.Copy
-			_, copyErr := io.Copy(sw, resp.Body)
+			// Capture usage before the bounded logging buffer can truncate it.
+			extractor := sseUsageExtractor{dialect: t.dialect}
+			_, copyErr := io.Copy(sw, io.TeeReader(resp.Body, &extractor))
 			if copyErr != nil {
 				resp.Body.Close()
 				return nil, copyErr
 			}
+			extractor.finish()
+			usage = extractor.usage
 		}
 		resp.Body.Close()
 
@@ -202,7 +208,7 @@ func (t *sseProxyTransport) RoundTrip(req *http.Request) (*http.Response, error)
 				Body:          io.NopCloser(bytes.NewReader(bufferedBody)),
 				ContentLength: int64(len(bufferedBody)),
 			}
-			t.onComplete(logResp, bufferedBody)
+			t.onComplete(logResp, bufferedBody, usage)
 		}
 
 		// Return sentinel error to prevent ReverseProxy from writing again
