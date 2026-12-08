@@ -28,12 +28,13 @@ type FilePolicyDecision struct {
 
 // FileApprovalRequest contains the file operation shown to an approver.
 type FileApprovalRequest struct {
-	SessionID string
-	Path      string
-	Path2     string
-	Operation string
-	Rule      string
-	Message   string
+	SessionID    string
+	Path         string
+	Path2        string
+	ApprovalPath string // Operand whose policy requires approval; Path and Path2 stay in syscall order.
+	Operation    string
+	Rule         string
+	Message      string
 }
 
 // FileApprovalRequester resolves approve decisions synchronously.
@@ -165,8 +166,8 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 	// For dual-path syscalls (rename, link), also check the second path.
 	if req.Path2 != "" {
 		dec2 := h.policy.CheckFile(req.Path2, req.Operation)
-		// Deny takes precedence; otherwise either path can require approval.
-		if dec2.EffectiveDecision == "deny" || (dec.EffectiveDecision != "deny" && dec2.EffectiveDecision == "approve") {
+		// Deny takes precedence; retain the first approval rule when both paths require approval.
+		if dec2.EffectiveDecision == "deny" || (dec.EffectiveDecision != "deny" && dec.EffectiveDecision != "approve" && dec2.EffectiveDecision == "approve") {
 			dec = dec2
 			approvalPath = req.Path2
 		}
@@ -180,12 +181,13 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 		if h.approver != nil {
 			var err error
 			approved, err = h.approver.RequestFileApproval(ctx, FileApprovalRequest{
-				SessionID: req.SessionID,
-				Path:      approvalPath,
-				Path2:     req.Path2,
-				Operation: req.Operation,
-				Rule:      dec.Rule,
-				Message:   dec.Message,
+				SessionID:    req.SessionID,
+				Path:         req.Path,
+				Path2:        req.Path2,
+				ApprovalPath: approvalPath,
+				Operation:    req.Operation,
+				Rule:         dec.Rule,
+				Message:      dec.Message,
 			})
 			if err != nil {
 				approved = false

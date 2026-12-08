@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/agentsh/agentsh/pkg/types"
@@ -193,6 +194,58 @@ func TestFileHandler_ApproveRequiresApproval(t *testing.T) {
 			if tt.approver != nil {
 				assert.Equal(t, req.Path, tt.approver.request.Path)
 				assert.Equal(t, req.SessionID, tt.approver.request.SessionID)
+			}
+		})
+	}
+}
+
+func TestFileHandler_DualPathApprovalPreservesOperands(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source")
+	destination := filepath.Join(filepath.Dir(source), "destination")
+	for _, operation := range []string{"rename", "link"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, tt := range []struct {
+				name         string
+				source       string
+				destination  string
+				approvalPath string
+				rule         string
+				want         string
+			}{
+				{name: "source approval", source: "approve", destination: "allow", approvalPath: source, rule: "source-rule", want: ActionContinue},
+				{name: "destination approval", source: "allow", destination: "approve", approvalPath: destination, rule: "destination-rule", want: ActionContinue},
+				{name: "both approvals retain source rule", source: "approve", destination: "approve", approvalPath: source, rule: "source-rule", want: ActionContinue},
+				{name: "source deny wins", source: "deny", destination: "approve", want: ActionDeny},
+				{name: "destination deny wins", source: "approve", destination: "deny", want: ActionDeny},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+						source:      {Decision: tt.source, EffectiveDecision: tt.source, Rule: "source-rule", Message: "source message"},
+						destination: {Decision: tt.destination, EffectiveDecision: tt.destination, Rule: "destination-rule", Message: "destination message"},
+					}}
+					approver := &mockFileApprover{approved: true}
+					h := NewFileHandler(policy, nil, nil, true)
+					h.SetApprover(approver)
+					nr := int32(unix.SYS_RENAMEAT2)
+					if operation == "link" {
+						nr = int32(unix.SYS_LINKAT)
+					}
+					result, _ := h.HandleContext(context.Background(), FileRequest{
+						Path: source, Path2: destination, Operation: operation, Syscall: nr, SessionID: "session",
+					})
+					assert.Equal(t, tt.want, result.Action)
+					if tt.approvalPath == "" {
+						assert.Empty(t, approver.request)
+						return
+					}
+					assert.Equal(t, source, approver.request.Path)
+					assert.Equal(t, destination, approver.request.Path2)
+					assert.Equal(t, tt.approvalPath, approver.request.ApprovalPath)
+					assert.Equal(t, tt.rule, approver.request.Rule)
+					assert.Equal(t, policy.decisions[tt.approvalPath].Message, approver.request.Message)
+					assert.Equal(t, operation, approver.request.Operation)
+					assert.Equal(t, "session", approver.request.SessionID)
+				})
 			}
 		})
 	}

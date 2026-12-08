@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"log/slog"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/agentsh/agentsh/internal/config"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/google/uuid"
 )
 
 var (
@@ -38,6 +40,28 @@ func (w *filePolicyEngineWrapper) CheckFile(path, operation string) unixmon.File
 		Rule:              dec.Rule,
 		Message:           dec.Message,
 	}
+}
+
+func (a *approvalRequesterAdapter) RequestFileApproval(ctx context.Context, req unixmon.FileApprovalRequest) (bool, error) {
+	apr := approvals.Request{
+		ID:        "approval-" + uuid.NewString(),
+		SessionID: req.SessionID,
+		Kind:      "file",
+		Target:    req.Path,
+		Rule:      req.Rule,
+		Message:   req.Message,
+		Fields: map[string]any{
+			"operation":     req.Operation,
+			"path2":         req.Path2,
+			"approval_path": req.ApprovalPath,
+			"source":        "seccomp",
+		},
+	}
+	res, err := a.mgr.RequestApproval(ctx, apr)
+	if err != nil {
+		return false, err
+	}
+	return res.Approved, nil
 }
 
 // createFileHandler creates a FileHandler from configuration.

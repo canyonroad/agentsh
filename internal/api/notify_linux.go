@@ -129,27 +129,6 @@ func (a *approvalRequesterAdapter) RequestExecApproval(ctx context.Context, req 
 	return res.Approved, nil
 }
 
-func (a *approvalRequesterAdapter) RequestFileApproval(ctx context.Context, req unixmon.FileApprovalRequest) (bool, error) {
-	apr := approvals.Request{
-		ID:        "approval-" + uuid.NewString(),
-		SessionID: req.SessionID,
-		Kind:      "file",
-		Target:    req.Path,
-		Rule:      req.Rule,
-		Message:   req.Message,
-		Fields: map[string]any{
-			"operation": req.Operation,
-			"path2":     req.Path2,
-			"source":    "seccomp",
-		},
-	}
-	res, err := a.mgr.RequestApproval(ctx, apr)
-	if err != nil {
-		return false, err
-	}
-	return res.Approved, nil
-}
-
 // notifyHandlerRecover is the deferred recovery function for the notify handler
 // goroutine. It logs the panic with a stack trace, persists an event to the
 // store, and publishes it to the broker (both best-effort). Each sink is

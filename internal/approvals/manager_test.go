@@ -76,6 +76,25 @@ func TestRequestApproval_PromptResultWins(t *testing.T) {
 	}
 }
 
+func TestRequestDisplayTarget_DualPathFile(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		req  Request
+		want string
+	}{
+		{name: "dual path file", req: Request{Kind: "file", Target: "original", Fields: map[string]any{"path2": "destination"}}, want: "original -> destination"},
+		{name: "single path file", req: Request{Kind: "file", Target: "original"}, want: "original"},
+		{name: "empty second path", req: Request{Kind: "file", Target: "original", Fields: map[string]any{"path2": ""}}, want: "original"},
+		{name: "non-file target", req: Request{Kind: "command", Target: "command", Fields: map[string]any{"path2": "destination"}}, want: "command"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.req.displayTarget(); got != tt.want {
+				t.Errorf("displayTarget() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestManagerTOTPMode(t *testing.T) {
 	mgr := New("totp", 5*time.Second, nil)
 
