@@ -412,36 +412,56 @@ func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 // resolveTraceeSymlink follows symlinks in the tracee's filesystem view, so a
 // rule matches the inode the kernel actually touches. A path that does not
 // exist yet resolves through its parent, keeping the basename.
-func resolveTraceeSymlink(pid int, path string) string {
+func resolveTraceeSymlink(pid int, path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return path, nil
+	}
 	// Resolve the magic link itself first: EvalSymlinks("/proc/<pid>/root/...")
 	// can mis-handle it (gVisor), which would silently return the link path.
 	root, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/root")
 	if err != nil {
-		return path
+		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Join(root, path))
 	if err != nil {
 		// Nonexistent target (create): resolve the parent, keep the basename.
 		dir, base := filepath.Split(path)
 		if dir == "" {
-			return path
+			return "", err
 		}
 		rdir, derr := filepath.EvalSymlinks(filepath.Join(root, filepath.Clean(dir)))
 		if derr != nil {
-			return path
+			return "", err
 		}
 		resolved = filepath.Join(rdir, base)
 	}
-	if !strings.HasPrefix(resolved, root) {
-		return path
+	relToRoot, err := filepath.Rel(root, resolved)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("resolved path %q escapes tracee root %q", resolved, root)
 	}
 	// Keep the tracee-absolute form: "/" + "etc/x" must stay "/etc/x", since a
 	// non-absolute path is allowed without evaluation by the file handler.
 	rel := strings.TrimPrefix(resolved, root)
-	if !strings.HasPrefix(rel, "/") {
-		rel = "/" + rel
+	if !strings.HasPrefix(rel, string(filepath.Separator)) {
+		rel = string(filepath.Separator) + rel
 	}
-	return rel
+	return rel, nil
+}
+
+func resolveFileSymlinks(pid int, syscall int32, path, path2 string) (string, string, bool, error) {
+	resolved, err := resolveTraceeSymlink(pid, path)
+	if err != nil {
+		return "", "", false, err
+	}
+	symlinkSnapshot := syscall == unix.SYS_TRUNCATE && resolved != path
+	if path2 == "" {
+		return resolved, "", symlinkSnapshot, nil
+	}
+	resolved2, err := resolveTraceeSymlink(pid, path2)
+	if err != nil {
+		return "", "", false, err
+	}
+	return resolved, resolved2, symlinkSnapshot, nil
 }
 
 // resolvePathAt reads a path string from tracee memory and resolves it

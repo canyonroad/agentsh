@@ -616,9 +616,52 @@ func TestTruncateSyscalls(t *testing.T) {
 // The root prefix must not be stripped into a relative path: the file handler
 // allows non-absolute paths without evaluating them.
 func TestResolveTraceeSymlinkKeepsAbsolute(t *testing.T) {
-	// pid 1 always exists; /proc/1/root is "/" for the host.
-	target := resolveTraceeSymlink(1, "/etc/hostname")
+	target, err := resolveTraceeSymlink(os.Getpid(), "/etc/hostname")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if target != "/etc/hostname" {
 		t.Fatalf("resolved %q, want /etc/hostname", target)
+	}
+}
+
+func TestResolveFileSymlinks_AllFileSyscalls(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	syscalls := []int32{
+		unix.SYS_OPENAT, unix.SYS_OPENAT2,
+		unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
+		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_FCHMODAT, unix.SYS_FCHOWNAT,
+		unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
+		unix.SYS_READLINKAT, unix.SYS_MKNODAT,
+		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
+	}
+	syscalls = append(syscalls, legacyFileSyscallList()...)
+	for _, syscall := range syscalls {
+		t.Run(fileSyscallName(syscall), func(t *testing.T) {
+			resolved, _, _, err := resolveFileSymlinks(os.Getpid(), syscall, link, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved != target {
+				t.Fatalf("resolved %q, want %q", resolved, target)
+			}
+		})
+	}
+}
+
+func TestResolveFileSymlinks_ReportsResolutionFailure(t *testing.T) {
+	_, _, _, err := resolveFileSymlinks(-1, unix.SYS_OPENAT, "/tmp/link", "")
+	if err == nil {
+		t.Fatal("expected resolution error")
 	}
 }

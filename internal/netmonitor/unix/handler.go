@@ -537,17 +537,31 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		path2 = p2
 	}
 
-	// truncate follows symlinks, so judge the resolved target. It is only a
-	// pre-CONTINUE snapshot, so mark it and let the handler decide (deny while
-	// enforcing, audit-only otherwise).
-	// shortcut: a symlink truncate is denied while enforcing; upgrade to
-	// fd-bound mediation if truncating through links must be allowed.
-	symlinkSnapshot := false
-	if args.Nr == unix.SYS_TRUNCATE {
-		if target := resolveTraceeSymlink(pid, path); target != path {
-			path = target
-			symlinkSnapshot = true
+	// Resolve descriptor aliases before symlinks so /proc/self refers to the
+	// tracee rather than the supervisor performing EvalSymlinks.
+	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
+		path = resolved
+	}
+	if path2 != "" {
+		if resolved, wasProcFD := resolveProcFD(pid, path2); wasProcFD {
+			path2 = resolved
 		}
+	}
+
+	// Judge the resolved targets for every file syscall. truncate remains a
+	// pre-CONTINUE snapshot and is denied while enforcing to avoid a symlink
+	// retarget race.
+	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, path, path2)
+	if err != nil {
+		slog.Warn("file handler: symlink resolution failed", "pid", pid, "error", err, "session_id", sessID)
+		if h.enforce {
+			if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+				slog.Error("file handler: deny response failed", "pid", pid, "error", err)
+			}
+		} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
+		}
+		return
 	}
 
 	operation := syscallToOperation(args.Nr, fileArgs.Flags)
@@ -686,20 +700,8 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 		path2 = p2
 	}
 
-	// truncate follows symlinks: judge the resolved target (see above).
-	symlinkSnapshot := false
-	if args.Nr == unix.SYS_TRUNCATE {
-		if target := resolveTraceeSymlink(pid, path); target != path {
-			path = target
-			symlinkSnapshot = true
-		}
-	}
-
-	operation := syscallToOperation(args.Nr, fileArgs.Flags)
-
-	// Resolve /proc/self/fd/N, /proc/<pid>/fd/N, /dev/fd/N aliases before
-	// both policy evaluation AND emulation. Without this, emulateOpenat would
-	// open /proc/<pid>/root/proc/self/fd/N in the supervisor's context.
+	// Resolve descriptor aliases before symlinks so /proc/self refers to the
+	// tracee rather than the supervisor performing EvalSymlinks.
 	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
 		path = resolved
 	}
@@ -708,6 +710,21 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			path2 = resolved
 		}
 	}
+
+	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, path, path2)
+	if err != nil {
+		slog.Warn("emulated file handler: symlink resolution failed", "pid", pid, "error", err, "session_id", sessID)
+		if h.enforce {
+			if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+				slog.Error("emulated file handler: deny response failed", "pid", pid, "error", err)
+			}
+		} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("emulated file handler: continue response failed", "pid", pid, "error", err)
+		}
+		return
+	}
+
+	operation := syscallToOperation(args.Nr, fileArgs.Flags)
 
 	frequest := FileRequest{
 		PID: pid, Syscall: args.Nr, Path: path, Path2: path2,
