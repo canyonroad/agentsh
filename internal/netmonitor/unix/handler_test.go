@@ -352,3 +352,29 @@ func TestHandleFileNotification_Openat2InRootUsesDirfdPolicy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "keep", string(contents))
 }
+
+func TestHandleFileNotification_EmptyPathStatsDanglingDescriptor(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "dangling")
+	require.NoError(t, os.Symlink("missing", link))
+	fd, err := unix.Open(link, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	ptr := pathToPtr(t, "")
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			h := NewFileHandler(&mockFilePolicy{}, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_NEWFSTATAT)
+			req.Data.Args = []uint64{uint64(fd), ptr, 0, unix.AT_EMPTY_PATH, 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1, "descriptor stats must reach policy without re-following their leaf")
+			assert.Equal(t, link, emitter.events[0].Path)
+			assert.Equal(t, "allowed", emitter.events[0].EffectiveAction)
+		})
+	}
+}

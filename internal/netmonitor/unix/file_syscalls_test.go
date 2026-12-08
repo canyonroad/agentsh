@@ -706,7 +706,7 @@ func TestResolveFileSymlinks_SyscallLeafSemantics(t *testing.T) {
 			if tt.second {
 				path2 = path
 			}
-			resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{Flags: tt.flags, ResolveFlags: tt.resolve}, path, path2)
+			resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{Flags: tt.flags, ResolveFlags: tt.resolve, PathPtr: pathToPtr(t, path)}, path, path2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -750,7 +750,7 @@ func TestResolveFileSymlinks_ProcFDLeafSemantics(t *testing.T) {
 		{unix.SYS_READLINKAT, entry},
 	} {
 		t.Run(fileSyscallName(tt.nr), func(t *testing.T) {
-			got, _, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{}, alias, "")
+			got, _, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{PathPtr: pathToPtr(t, alias)}, alias, "")
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -956,4 +956,83 @@ func TestResolveFileSymlinks_Openat2MissingCreateLeaf(t *testing.T) {
 	assert.Equal(t, filepath.Join(sandbox, "new"), path)
 	_, err = os.Lstat(path)
 	assert.True(t, os.IsNotExist(err), "policy lookup must not create a file")
+}
+
+func TestResolveFileSymlinks_EmptyPathDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "dangling")
+	require.NoError(t, os.Symlink("missing", link))
+	fd, err := unix.Open(link, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	var stat unix.Stat_t
+	require.NoError(t, unix.Fstatat(fd, "", &stat, unix.AT_EMPTY_PATH))
+	require.Equal(t, uint32(unix.S_IFLNK), stat.Mode&unix.S_IFMT, "the kernel stats the descriptor's symlink inode")
+	for _, nr := range []int32{unix.SYS_NEWFSTATAT, unix.SYS_STATX, unix.SYS_FACCESSAT2,
+		unix.SYS_FCHOWNAT, unix.SYS_LINKAT, unix.SYS_UTIMENSAT, unix.SYS_READLINKAT} {
+		t.Run(fileSyscallName(nr), func(t *testing.T) {
+			flags := uint32(unix.AT_EMPTY_PATH)
+			if nr == unix.SYS_READLINKAT {
+				flags = 0
+			}
+			args := FileArgs{Dirfd: int32(fd), PathPtr: pathToPtr(t, ""), Flags: flags}
+			path, err := resolveFileArgsPath(os.Getpid(), args)
+			require.NoError(t, err)
+			var second string
+			if nr == unix.SYS_LINKAT {
+				second = filepath.Join(dir, "new")
+			}
+			resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), nr, args, path, second)
+			require.NoError(t, err, "must not re-follow a dangling descriptor leaf")
+			assert.Equal(t, link, resolved)
+			assert.Equal(t, second, resolved2)
+			for _, deny := range []bool{false, true} {
+				policy := &mockFilePolicy{}
+				want := ActionContinue
+				if deny {
+					policy.decisions = map[string]FilePolicyDecision{link: {Decision: "deny", EffectiveDecision: "deny", Rule: "deny-link"}}
+					want = ActionDeny
+				}
+				handler := NewFileHandler(policy, NewMountRegistry(), nil, true)
+				result, _ := handler.Handle(FileRequest{PID: os.Getpid(), Syscall: nr, Path: resolved,
+					Path2: resolved2, Flags: flags, Operation: syscallToOperation(nr, flags)})
+				assert.Equal(t, want, result.Action, "descriptor paths must still be evaluated against policy")
+			}
+		})
+	}
+}
+
+func TestResolveFileSymlinks_NonemptyPathWithEmptyPathFlag(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.WriteFile(target, nil, 0o600))
+	require.NoError(t, os.Symlink(target, link))
+	for _, nr := range []int32{unix.SYS_NEWFSTATAT, unix.SYS_STATX, unix.SYS_FACCESSAT2,
+		unix.SYS_FCHOWNAT, unix.SYS_LINKAT, unix.SYS_UTIMENSAT} {
+		t.Run(fileSyscallName(nr), func(t *testing.T) {
+			flags := uint32(unix.AT_EMPTY_PATH)
+			if nr == unix.SYS_LINKAT {
+				flags |= unix.AT_SYMLINK_FOLLOW
+			}
+			args := FileArgs{Dirfd: unix.AT_FDCWD, PathPtr: pathToPtr(t, link), Flags: flags}
+			path, _, _, err := resolveFileSymlinks(os.Getpid(), nr, args, link, "")
+			require.NoError(t, err)
+			assert.Equal(t, target, path, "AT_EMPTY_PATH must not suppress traversal for nonempty pathnames")
+		})
+	}
+}
+
+func TestResolveFileSymlinks_DescriptorDoesNotFollowLeaf(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "dangling")
+	require.NoError(t, os.Symlink("missing", link))
+	fd, err := unix.Open(link, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	args := extractFileArgs(SyscallArgs{Nr: unix.SYS_UTIMENSAT, Arg0: uint64(fd)})
+	path, err := resolveFileArgsPath(os.Getpid(), args)
+	require.NoError(t, err)
+	resolved, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_UTIMENSAT, args, path, "")
+	require.NoError(t, err)
+	assert.Equal(t, link, resolved)
 }

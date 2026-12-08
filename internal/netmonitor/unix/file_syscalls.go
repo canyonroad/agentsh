@@ -591,14 +591,46 @@ func resolveOpenat2Path(pid int, fileArgs FileArgs) (string, error) {
 	return filepath.Join(separator, rel, leaf), nil
 }
 
+func fileSyscallAllowsEmptyPath(nr int32, flags uint32) bool {
+	switch nr {
+	case unix.SYS_READLINKAT:
+		return true // readlinkat supports an empty pathname without AT_EMPTY_PATH.
+	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
+		unix.SYS_FCHOWNAT, unix.SYS_LINKAT, unix.SYS_UTIMENSAT:
+		return flags&unix.AT_EMPTY_PATH != 0
+	default:
+		return false
+	}
+}
+
 func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {
 	if syscall == unix.SYS_OPENAT2 && fileArgs.ResolveFlags != 0 {
 		resolved, err := resolveOpenat2Path(pid, fileArgs)
 		return resolved, "", false, err
 	}
-	resolved, err := resolveTraceeSymlink(pid, path, fileSyscallFollowsLeaf(syscall, fileArgs.Flags, fileArgs.ResolveFlags))
-	if err != nil {
-		return "", "", false, err
+	descriptorPath := fileArgs.HasFdPath
+	if !descriptorPath && fileSyscallAllowsEmptyPath(syscall, fileArgs.Flags) {
+		name, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
+		if err != nil {
+			return "", "", false, err
+		}
+		if name == "" {
+			var err error
+			path, err = resolveFileArgsPath(pid, FileArgs{HasFdPath: true, FdPath: fileArgs.Dirfd})
+			if err != nil {
+				return "", "", false, err
+			}
+			descriptorPath = true
+		}
+	}
+	// Descriptor operations already name an inode, even an O_PATH symlink inode.
+	resolved := path
+	if !descriptorPath {
+		var err error
+		resolved, err = resolveTraceeSymlink(pid, path, fileSyscallFollowsLeaf(syscall, fileArgs.Flags, fileArgs.ResolveFlags))
+		if err != nil {
+			return "", "", false, err
+		}
 	}
 	symlinkSnapshot := syscall == unix.SYS_TRUNCATE && resolved != path
 	if path2 == "" {
