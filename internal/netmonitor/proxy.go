@@ -44,6 +44,13 @@ type Proxy struct {
 	ln   net.Listener
 	wg   sync.WaitGroup
 	done chan struct{}
+
+	// connMu guards conns and closed. Accepted connections are tracked so
+	// Close can shut them: an idle CONNECT tunnel never selects on done and
+	// has no deadline, so wg.Wait would block forever without this.
+	connMu sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
 }
 
 func StartProxy(listenAddr string, sessionID string, sess *session.Session, engine *policy.Engine, approvalsMgr *approvals.Manager, emit Emitter, dbBypass ...*dbevents.BypassEmitter) (*Proxy, string, error) {
@@ -82,8 +89,36 @@ func (p *Proxy) SetDBBypassEmitter(em *dbevents.BypassEmitter) {
 func (p *Proxy) Close() error {
 	close(p.done)
 	err := p.ln.Close()
+	p.connMu.Lock()
+	p.closed = true
+	for c := range p.conns {
+		_ = c.Close()
+	}
+	p.connMu.Unlock()
 	p.wg.Wait()
 	return err
+}
+
+// trackConn registers an accepted connection for Close to tear down. It
+// reports false once Close has run, so the accept loop cannot add a
+// connection that nothing will ever close.
+func (p *Proxy) trackConn(c net.Conn) bool {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.closed {
+		return false
+	}
+	if p.conns == nil {
+		p.conns = make(map[net.Conn]struct{})
+	}
+	p.conns[c] = struct{}{}
+	return true
+}
+
+func (p *Proxy) untrackConn(c net.Conn) {
+	p.connMu.Lock()
+	delete(p.conns, c)
+	p.connMu.Unlock()
 }
 
 func (p *Proxy) acceptLoop() {
@@ -98,9 +133,14 @@ func (p *Proxy) acceptLoop() {
 				continue
 			}
 		}
+		if !p.trackConn(conn) {
+			_ = conn.Close()
+			return
+		}
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
+			defer p.untrackConn(conn)
 			_ = p.handleConn(conn)
 		}()
 	}
