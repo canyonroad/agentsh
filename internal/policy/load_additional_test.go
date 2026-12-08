@@ -3,6 +3,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,53 @@ func TestResolvePolicyPathFindsVariants(t *testing.T) {
 func TestResolvePolicyPathNotFound(t *testing.T) {
 	if _, err := ResolvePolicyPath(t.TempDir(), "missing"); err == nil {
 		t.Fatalf("expected not found error")
+	}
+}
+
+func TestLoadRejectsUnknownCommandRuleFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "command field",
+			yaml: `
+version: 1
+name: typo-test
+command_rules:
+  - name: allow-dev-tools
+    comands: [git]
+    decision: allow
+`,
+			wantErr: "field comands not found",
+		},
+		{
+			name: "context field",
+			yaml: `
+version: 1
+name: typo-test
+command_rules:
+  - name: allow-dev-tools
+    commands: [git]
+    context:
+      min_dept: 1
+    decision: allow
+`,
+			wantErr: "field min_dept not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadFromBytes([]byte(tt.yaml))
+			if err == nil {
+				t.Fatal("LoadFromBytes accepted unknown command rule field")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("LoadFromBytes() error = %q, want %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 
