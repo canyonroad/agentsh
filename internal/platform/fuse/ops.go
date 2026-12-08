@@ -32,39 +32,26 @@ func (f *fuseFS) realPath(path string) string {
 }
 
 func (f *fuseFS) escapesRealRoot(path string, mustExist bool) bool {
-	rootPath := filepath.Clean(f.realRoot)
-	root, err := filepath.EvalSymlinks(rootPath)
+	root, err := filepath.EvalSymlinks(f.realRoot)
 	if err != nil {
-		root = rootPath
+		return true
 	}
-	candidate := filepath.Clean(path)
-	if pathutil.IsRealPathUnder(candidate, rootPath) {
-		rel, err := filepath.Rel(rootPath, candidate)
+	if !mustExist {
+		// Split preserves .. until EvalSymlinks resolves preceding symlinks.
+		parent, leaf := filepath.Split(path)
+		resolvedParent, err := filepath.EvalSymlinks(parent)
 		if err != nil {
 			return true
 		}
-		candidate = filepath.Join(root, rel)
-	} else if !pathutil.IsRealPathUnder(candidate, root) {
-		return true
-	}
-
-	if !mustExist {
-		if _, err := os.Lstat(candidate); err == nil {
-			mustExist = true
+		path = filepath.Join(resolvedParent, leaf)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return !pathutil.IsRealPathUnder(path, root)
+		} else if err != nil {
+			return true
 		}
 	}
-	toResolve := candidate
-	if !mustExist {
-		toResolve = filepath.Dir(candidate)
-	}
-	resolved, err := filepath.EvalSymlinks(toResolve)
-	if err != nil {
-		return false
-	}
-	if !mustExist {
-		resolved = filepath.Join(resolved, filepath.Base(candidate))
-	}
-	return !pathutil.IsRealPathUnder(filepath.Clean(resolved), root)
+	resolved, err := filepath.EvalSymlinks(path)
+	return err != nil || !pathutil.IsRealPathUnder(resolved, root)
 }
 
 // checkPolicy checks the policy for a file operation.
@@ -477,12 +464,15 @@ func (f *fuseFS) Chmod(path string, mode uint32) int {
 
 func (f *fuseFS) Symlink(target string, newpath string) int {
 	virtPath := f.virtPath(newpath)
+	realPath := f.realPath(newpath)
 	if f.cfg.SymlinkEscapeDeny {
+		parent := filepath.Dir(realPath)
 		realTarget := target
 		if !filepath.IsAbs(realTarget) {
-			realTarget = filepath.Join(filepath.Dir(f.realPath(newpath)), realTarget)
+			// Join would collapse .. before resolving the target's symlinks.
+			realTarget = parent + string(filepath.Separator) + realTarget
 		}
-		if f.escapesRealRoot(realTarget, false) {
+		if f.escapesRealRoot(parent, true) || f.escapesRealRoot(realTarget, false) {
 			f.emitEvent("symlink_create", virtPath, platform.FileOpCreate, platform.DecisionDeny, true)
 			return -fuse.EACCES
 		}
@@ -495,7 +485,6 @@ func (f *fuseFS) Symlink(target string, newpath string) int {
 	}
 	f.emitEvent("symlink_create", virtPath, platform.FileOpCreate, decision, false, approvalID)
 
-	realPath := f.realPath(newpath)
 	if err := os.Symlink(target, realPath); err != nil {
 		return toErrno(err)
 	}
