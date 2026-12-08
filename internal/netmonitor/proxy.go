@@ -41,9 +41,11 @@ type Proxy struct {
 	emit      Emitter
 	dbBypass  atomic.Pointer[dbevents.BypassEmitter]
 
-	ln   net.Listener
-	wg   sync.WaitGroup
-	done chan struct{}
+	ln     net.Listener
+	wg     sync.WaitGroup
+	done   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// connMu guards conns and closed. Accepted connections are tracked so
 	// Close can shut them: an idle CONNECT tunnel never selects on done and
@@ -59,6 +61,7 @@ func StartProxy(listenAddr string, sessionID string, sess *session.Session, engi
 		return nil, "", err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &Proxy{
 		sessionID: sessionID,
 		sess:      sess,
@@ -67,6 +70,8 @@ func StartProxy(listenAddr string, sessionID string, sess *session.Session, engi
 		emit:      emit,
 		ln:        ln,
 		done:      make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	if len(dbBypass) > 0 {
 		p.SetDBBypassEmitter(dbBypass[0])
@@ -86,8 +91,18 @@ func (p *Proxy) SetDBBypassEmitter(em *dbevents.BypassEmitter) {
 	p.dbBypass.Store(em)
 }
 
+func (p *Proxy) requestContext() context.Context {
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return context.Background()
+}
+
 func (p *Proxy) Close() error {
 	close(p.done)
+	if p.cancel != nil {
+		p.cancel()
+	}
 	err := p.ln.Close()
 	p.connMu.Lock()
 	p.closed = true
@@ -154,6 +169,7 @@ func (p *Proxy) handleConn(c net.Conn) error {
 		return err
 	}
 	defer req.Body.Close()
+	req = req.WithContext(p.requestContext())
 
 	if strings.EqualFold(req.Method, http.MethodConnect) {
 		return p.handleConnect(c, req)
@@ -460,6 +476,7 @@ func (p *Proxy) handleHTTP(client net.Conn, req *http.Request) error {
 	transport := &http.Transport{
 		Proxy: nil,
 	}
+	defer transport.CloseIdleConnections()
 
 	req.RequestURI = ""
 	req.URL.Scheme = "http"
