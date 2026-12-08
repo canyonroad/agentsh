@@ -21,14 +21,14 @@ import (
 // mid-stream. It replaces the previous io.Copy approach where SSE interception
 // was audit-only.
 type SSEInterceptor struct {
-	registry  *mcpregistry.Registry
-	policy    *mcpinspect.PolicyEvaluator
-	analyzer  *mcpinspect.SessionAnalyzer
-	dialect   Dialect
-	sessionID string
-	requestID string
-	onEvent   func(mcpinspect.MCPToolCallInterceptedEvent)
-	logger    *slog.Logger
+	registry      *mcpregistry.Registry
+	policy        *mcpinspect.PolicyEvaluator
+	analyzer      *mcpinspect.SessionAnalyzer
+	dialect       Dialect
+	sessionID     string
+	requestID     string
+	onEvent       func(mcpinspect.MCPToolCallInterceptedEvent)
+	logger        *slog.Logger
 	rateLimiter   *mcpinspect.RateLimiterRegistry
 	versionPinCfg *config.MCPVersionPinningConfig
 
@@ -40,8 +40,10 @@ type SSEInterceptor struct {
 	// OpenAI state — tracked per choice index for n>1 support.
 	openAIChoices map[int]*openAIChoiceTracking
 
-	// Internal buffer for the complete output (returned to caller for logging).
+	// Bounded output prefix returned to the caller for logging.
 	buf bytes.Buffer
+
+	usageExtractor sseUsageExtractor
 
 	// clientErr tracks the first write error to the client, used to abort early.
 	clientErr error
@@ -79,6 +81,7 @@ func NewSSEInterceptor(
 		logger:         logger,
 		rateLimiter:    rateLimiter,
 		versionPinCfg:  versionPinCfg,
+		usageExtractor: sseUsageExtractor{dialect: dialect},
 		blockedIndices: make(map[int]bool),
 		openAIChoices:  make(map[int]*openAIChoiceTracking),
 	}
@@ -96,8 +99,8 @@ func (s *SSEInterceptor) getChoiceTracking(choiceIdx int) *openAIChoiceTracking 
 }
 
 // Stream reads SSE lines from upstream, evaluates tool calls against policy,
-// and writes (possibly modified) output to client. Returns the buffered output
-// for logging/auditing.
+// and writes (possibly modified) output to client. Returns an output prefix
+// capped at maxBufferedBodyBytes for logging/auditing.
 func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 	scanner := bufio.NewScanner(upstream)
 	scanner.Buffer(make([]byte, 0, sseMaxLineSize), sseMaxLineSize)
@@ -117,6 +120,7 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 		}
 
 		line := scanner.Text()
+		s.usageExtractor.addLine([]byte(line))
 
 		var outputLines []string
 
@@ -193,6 +197,7 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 		)
 	}
 
+	s.usageExtractor.finish()
 	return s.buf.Bytes()
 }
 
@@ -201,13 +206,15 @@ func (s *SSEInterceptor) Stream(upstream io.Reader, client io.Writer) []byte {
 func (s *SSEInterceptor) processAnthropicEvent(originalLine, data string) []string {
 	// Parse the event type.
 	var evt struct {
-		Type  string `json:"type"`
-		Index int    `json:"index"`
+		sseEvent
+		Index int `json:"index"`
 	}
 	if err := json.Unmarshal([]byte(data), &evt); err != nil {
 		// Can't parse — pass through.
 		return []string{originalLine}
 	}
+	s.usageExtractor.anthropic = evt.sseEvent
+	s.usageExtractor.parsed = true
 
 	switch evt.Type {
 	case "content_block_start":
@@ -465,8 +472,14 @@ func (s *SSEInterceptor) fireEvent(toolName, toolCallID, action, reason string, 
 func (s *SSEInterceptor) writeLine(client io.Writer, line string) {
 	lineBytes := []byte(line + "\n")
 
-	// Always buffer (for return value / logging) regardless of client state.
-	s.buf.Write(lineBytes)
+	// Limit logging capture without truncating live output or policy rewrites.
+	if room := maxBufferedBodyBytes - s.buf.Len(); room > 0 {
+		buffered := lineBytes
+		if len(buffered) > room {
+			buffered = buffered[:room]
+		}
+		s.buf.Write(buffered)
+	}
 
 	// Skip writing to client if a previous write already failed.
 	if s.clientErr != nil {
@@ -511,6 +524,9 @@ func (s *SSEInterceptor) processOpenAIEvent(originalLine string) []string {
 		// Unparseable — pass through.
 		return []string{originalLine}
 	}
+
+	s.usageExtractor.openAI = chunk.openAISSEChunk
+	s.usageExtractor.parsed = true
 
 	if len(chunk.Choices) == 0 {
 		return []string{originalLine}
@@ -576,16 +592,17 @@ func (s *SSEInterceptor) processOpenAIEvent(originalLine string) []string {
 
 // openAIChunk is the minimal structure we need to parse and rewrite OpenAI SSE chunks.
 type openAIChunk struct {
-	ID      string             `json:"id"`
-	Object  string             `json:"object"`
+	openAISSEChunk
+	ID      string              `json:"id"`
+	Object  string              `json:"object"`
 	Choices []openAIChunkChoice `json:"choices"`
 	// Preserve other fields via raw message.
 }
 
 type openAIChunkChoice struct {
-	Index        int                    `json:"index"`
-	Delta        openAIChunkDelta       `json:"delta"`
-	FinishReason *string                `json:"finish_reason"`
+	Index        int              `json:"index"`
+	Delta        openAIChunkDelta `json:"delta"`
+	FinishReason *string          `json:"finish_reason"`
 }
 
 type openAIChunkDelta struct {
@@ -595,9 +612,9 @@ type openAIChunkDelta struct {
 }
 
 type openAIChunkToolCall struct {
-	Index    int                        `json:"index"`
-	ID       string                     `json:"id,omitempty"`
-	Type     string                     `json:"type,omitempty"`
+	Index    int                         `json:"index"`
+	ID       string                      `json:"id,omitempty"`
+	Type     string                      `json:"type,omitempty"`
 	Function openAIChunkToolCallFunction `json:"function"`
 }
 

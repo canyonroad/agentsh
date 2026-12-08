@@ -3,13 +3,16 @@
 package api
 
 import (
+	"context"
 	"log/slog"
 	"sync"
 
+	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/capabilities"
 	"github.com/agentsh/agentsh/internal/config"
 	unixmon "github.com/agentsh/agentsh/internal/netmonitor/unix"
 	"github.com/agentsh/agentsh/internal/policy"
+	"github.com/google/uuid"
 )
 
 var (
@@ -39,9 +42,31 @@ func (w *filePolicyEngineWrapper) CheckFile(path, operation string) unixmon.File
 	}
 }
 
+func (a *approvalRequesterAdapter) RequestFileApproval(ctx context.Context, req unixmon.FileApprovalRequest) (bool, error) {
+	apr := approvals.Request{
+		ID:        "approval-" + uuid.NewString(),
+		SessionID: req.SessionID,
+		Kind:      "file",
+		Target:    req.Path,
+		Rule:      req.Rule,
+		Message:   req.Message,
+		Fields: map[string]any{
+			"operation":     req.Operation,
+			"path2":         req.Path2,
+			"approval_path": req.ApprovalPath,
+			"source":        "seccomp",
+		},
+	}
+	res, err := a.mgr.RequestApproval(ctx, apr)
+	if err != nil {
+		return false, err
+	}
+	return res.Approved, nil
+}
+
 // createFileHandler creates a FileHandler from configuration.
 // landlockEnabled indicates whether Landlock enforcement is configured (not just kernel-available).
-func createFileHandler(cfg config.SandboxSeccompFileMonitorConfig, pol *policy.Engine, emitter unixmon.Emitter, landlockEnabled bool) *unixmon.FileHandler {
+func createFileHandler(cfg config.SandboxSeccompFileMonitorConfig, pol *policy.Engine, emitter unixmon.Emitter, landlockEnabled bool, approvalMgr *approvals.Manager) *unixmon.FileHandler {
 	if !config.FileMonitorBoolWithDefault(cfg.Enabled, false) {
 		return nil
 	}
@@ -54,6 +79,9 @@ func createFileHandler(cfg config.SandboxSeccompFileMonitorConfig, pol *policy.E
 	registry := getMountRegistry()
 	enforce := config.FileMonitorBoolWithDefault(cfg.EnforceWithoutFUSE, false)
 	handler := unixmon.NewFileHandler(policyChecker, registry, emitter, enforce)
+	if approvalMgr != nil {
+		handler.SetApprover(&approvalRequesterAdapter{mgr: approvalMgr})
+	}
 
 	// Enable AddFD emulation when configured and the kernel supports it.
 	// IMPORTANT: emulated opens run in the supervisor's context, outside the

@@ -175,6 +175,8 @@ func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
 func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 	// Test that when AGENTSH_IN_SESSION=1 and .real doesn't exist,
 	// the shim falls back to looking up the shell in PATH.
+	// The marker is only honoured when a filter is inherited, so inherit one.
+	installAllowAllSeccompFilter(t)
 	repoRoot := repoRootOrSkip(t)
 	tmp := t.TempDir()
 
@@ -194,6 +196,7 @@ func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"AGENTSH_IN_SESSION=1",
 		"AGENTSH_BIN=/nonexistent/agentsh",
+		"AGENTSH_SHIM_DEBUG=1",
 		// PATH includes /bin and /usr/bin where real sh exists
 	)
 	out, err := cmd.CombinedOutput()
@@ -202,6 +205,10 @@ func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "PATH_FALLBACK_OK") {
 		t.Fatalf("expected PATH fallback to work, got %q", string(out))
+	}
+	// The marker must be honoured here because a filter is inherited.
+	if !strings.Contains(string(out), "inherited filter confirmed") {
+		t.Fatalf("expected the inherited filter to earn the marker, got %q", string(out))
 	}
 }
 

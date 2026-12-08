@@ -5,16 +5,128 @@ package unix
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/agentsh/agentsh/pkg/types"
+	seccomp "github.com/seccomp/libseccomp-golang"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestHandleFileNotificationEmulated_NoFollowDoesNotTruncateTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	contents := []byte("must not be truncated")
+	require.NoError(t, os.WriteFile(target, contents, 0o600))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+
+	req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+	req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT)
+	req.Data.Args = make([]uint64, 6)
+	req.Data.Args[0] = fdcwdUint64()
+	req.Data.Args[1] = uint64(uintptr(unsafe.Pointer(path)))
+	req.Data.Args[2] = unix.O_WRONLY | unix.O_TRUNC | unix.O_NOFOLLOW
+	h := NewFileHandler(&mockFilePolicy{}, nil, nil, true)
+	// A non-seccomp fd rejects responses but still exposes supervisor open side effects.
+	handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+	runtime.KeepAlive(path)
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, contents, got)
+	assert.True(t, shouldFallbackToContinue(unix.SYS_OPENAT, uint32(req.Data.Args[2]), 0),
+		"the kernel must enforce O_NOFOLLOW on the original pathname")
+}
+
+func TestHandleFileNotification_Openat2NoSymlinksNoFollowChecksLeaf(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, nil, 0o600))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+	how := unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW, Resolve: unix.RESOLVE_NO_SYMLINKS}
+
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			h := NewFileHandler(&mockFilePolicy{}, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT2)
+			req.Data.Args = []uint64{fdcwdUint64(), uint64(uintptr(unsafe.Pointer(path))), uint64(uintptr(unsafe.Pointer(&how))), uint64(unsafe.Sizeof(how)), 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1)
+			assert.Equal(t, link, emitter.events[0].Path)
+		})
+	}
+	runtime.KeepAlive(path)
+	runtime.KeepAlive(&how)
+}
+
+func TestHandleFileNotificationEmulated_DanglingSymlinkCannotCreateTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "denied-target")
+	link := filepath.Join(dir, "allowed-link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+	req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+	req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT)
+	req.Data.Args = []uint64{fdcwdUint64(), uint64(uintptr(unsafe.Pointer(path))), unix.O_WRONLY | unix.O_CREAT, 0o600, 0, 0}
+	policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		target: {Decision: "deny", EffectiveDecision: "deny"},
+	}}
+	handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req,
+		NewFileHandler(policy, nil, nil, true), "test")
+	runtime.KeepAlive(path)
+	_, err = os.Stat(target)
+	assert.True(t, os.IsNotExist(err), "create through a dangling leaf must not bypass target policy")
+}
+
+func TestHandleFileNotification_FutimensUsesFDPolicy(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "futimens")
+	require.NoError(t, err)
+	defer file.Close()
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+				file.Name(): {Decision: "deny", EffectiveDecision: "deny", Rule: "deny-timestamps"},
+			}}
+			h := NewFileHandler(policy, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_UTIMENSAT)
+			req.Data.Args = []uint64{uint64(file.Fd()), 0, 0, 0, 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1, "futimens must reach policy evaluation, not fail reading NULL")
+			assert.Equal(t, file.Name(), emitter.events[0].Path)
+			assert.Equal(t, "blocked", emitter.events[0].EffectiveAction)
+			require.NotNil(t, emitter.events[0].Policy)
+			assert.Equal(t, "deny-timestamps", emitter.events[0].Policy.Rule)
+		})
+	}
+}
 
 func TestServeNotify_RoutesExecve(t *testing.T) {
 	// Verify the routing logic is correct
@@ -194,5 +306,75 @@ func TestServeNotify_DoesNotHangOnCancelledContext(t *testing.T) {
 	case <-done:
 	case <-time.After(1 * time.Second):
 		t.Fatal("ServeNotify did not exit with cancelled context")
+	}
+}
+
+func TestHandleFileNotification_Openat2InRootUsesDirfdPolicy(t *testing.T) {
+	sandbox := t.TempDir()
+	allowed := filepath.Join(string(filepath.Separator), "allowed", "file")
+	subject := filepath.Join(sandbox, allowed)
+	require.NoError(t, os.MkdirAll(filepath.Dir(subject), 0o700))
+	require.NoError(t, os.WriteFile(subject, []byte("keep"), 0o600))
+	dir, err := os.Open(sandbox)
+	require.NoError(t, err)
+	defer dir.Close()
+	probe, err := unix.Openat2(int(dir.Fd()), ".", &unix.OpenHow{Flags: unix.O_PATH})
+	if err == unix.ENOSYS {
+		t.Skip("kernel does not support openat2; flagged lookups fail closed")
+	}
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(probe))
+	ptr := pathToPtr(t, allowed)
+	how := unix.OpenHow{Flags: unix.O_TRUNC, Resolve: unix.RESOLVE_IN_ROOT}
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+				allowed: {Decision: "allow", EffectiveDecision: "allow", Rule: "host-allowed"},
+				subject: {Decision: "deny", EffectiveDecision: "deny", Rule: "sandbox-denied"},
+			}}
+			h := NewFileHandler(policy, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT2)
+			req.Data.Args = []uint64{uint64(dir.Fd()), ptr, uint64(uintptr(unsafe.Pointer(&how))), uint64(unsafe.Sizeof(how)), 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1)
+			assert.Equal(t, subject, emitter.events[0].Path)
+			assert.Equal(t, "blocked", emitter.events[0].EffectiveAction)
+		})
+	}
+	runtime.KeepAlive(&how)
+	contents, err := os.ReadFile(subject)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(contents))
+}
+
+func TestHandleFileNotification_EmptyPathStatsDanglingDescriptor(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "dangling")
+	require.NoError(t, os.Symlink("missing", link))
+	fd, err := unix.Open(link, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fd)
+	ptr := pathToPtr(t, "")
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			h := NewFileHandler(&mockFilePolicy{}, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_NEWFSTATAT)
+			req.Data.Args = []uint64{uint64(fd), ptr, 0, unix.AT_EMPTY_PATH, 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1, "descriptor stats must reach policy without re-following their leaf")
+			assert.Equal(t, link, emitter.events[0].Path)
+			assert.Equal(t, "allowed", emitter.events[0].EffectiveAction)
+		})
 	}
 }

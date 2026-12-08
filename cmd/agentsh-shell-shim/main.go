@@ -154,13 +154,17 @@ func main() {
 		}
 	}
 
-	// Recursion guard: when agentsh executes a process, it sets AGENTSH_IN_SESSION=1.
-	// In that case, run the real shell directly. We try .real first (for proper shim
-	// installations) but fall back to system shell via PATH for containers/environments
-	// where the shim is installed but .real doesn't exist.
+	// Recursion guard: agentsh sets AGENTSH_IN_SESSION=1, but the caller can forge
+	// that marker. Honour it only when the kernel confirms an inherited filter.
+	// We try .real first (for proper shim installations) but fall back to the system
+	// shell via PATH for containers/environments where .real doesn't exist.
 	inSession := strings.TrimSpace(os.Getenv("AGENTSH_IN_SESSION"))
-	debugLog("recursion check: AGENTSH_IN_SESSION=%q", inSession)
+	seccompFilters := 0
 	if inSession == "1" {
+		seccompFilters = kernelinstall.SeccompFilterCount()
+	}
+	debugLog("recursion check: AGENTSH_IN_SESSION=%q Seccomp_filters=%d", inSession, seccompFilters)
+	if inSessionMarkerEarned(inSession, seccompFilters) {
 		inSessShell, inSessErr := resolveRealShell(shellName)
 		if inSessErr != nil {
 			// Fall back to looking up the shell in PATH (skipping ourselves)
@@ -172,9 +176,12 @@ func main() {
 				)
 			}
 		}
-		debugLog("recursion guard: executing real shell %s", inSessShell)
+		debugLog("recursion guard: inherited filter confirmed, executing real shell %s", inSessShell)
 		runAndExit(inSessShell, argv0, os.Args[1:], os.Environ())
 		return
+	}
+	if inSession == "1" {
+		debugLog("recursion guard: marker ignored without an inherited filter; routing through agentsh exec")
 	}
 
 	// Non-bypass paths (non-interactive, ready-gate, and the full agentsh exec
@@ -329,6 +336,10 @@ func main() {
 	// process. Running as a child keeps the shim's pipes alive and the parent
 	// process visible to the toolbox until all output is written.
 	runAndExit(agentshBin, "", args[1:], os.Environ())
+}
+
+func inSessionMarkerEarned(marker string, seccompFilters int) bool {
+	return marker == "1" && seccompFilters > 0
 }
 
 // isMCPCommand checks if the command being executed is an MCP server.

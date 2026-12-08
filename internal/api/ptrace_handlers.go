@@ -405,16 +405,14 @@ func (r *ptraceHandlerRouter) HandleNetwork(ctx context.Context, nc ptrace.Netwo
 	}
 
 	switch decision.EffectiveDecision {
+	case types.DecisionAllow, types.DecisionAudit:
+		return ptrace.NetworkResult{Allow: true, Action: "allow"}
 	case types.DecisionDeny:
 		r.emitDBBypassAttempt(ctx, pe, nc.SessionID, "", nc.PID, decision.Rule, decision.Message)
-		return ptrace.NetworkResult{
-			Allow:  false,
-			Action: "deny",
-			Errno:  int32(syscall.EACCES),
-		}
-	default:
-		return ptrace.NetworkResult{Allow: true, Action: "allow"}
 	}
+	// ptrace cannot resolve an approval synchronously and a network redirect
+	// has nowhere to go, so every remaining decision fails closed.
+	return ptrace.NetworkResult{Allow: false, Action: "deny", Errno: int32(syscall.EACCES)}
 }
 
 func (r *ptraceHandlerRouter) HandleSignal(ctx context.Context, sc ptrace.SignalContext) ptrace.SignalResult {

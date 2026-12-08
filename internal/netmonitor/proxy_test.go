@@ -1,6 +1,7 @@
 package netmonitor
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -145,6 +146,75 @@ func TestStartProxyInstallsInitialDBBypassEmitter(t *testing.T) {
 
 	if len(capture.events) != 1 {
 		t.Fatalf("db bypass events = %d, want 1", len(capture.events))
+	}
+}
+
+// TestProxyCloseUnblocksIdleConnectTunnel pins down #463: an accepted
+// CONNECT tunnel with no traffic has no deadline and never selects on done,
+// so before accepted conns were tracked, Close blocked forever in wg.Wait.
+func TestProxyCloseUnblocksIdleConnectTunnel(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstream.Close()
+	upCh := make(chan net.Conn, 1)
+	go func() {
+		if c, acceptErr := upstream.Accept(); acceptErr == nil {
+			upCh <- c
+		}
+	}()
+
+	p, proxyURL, err := StartProxy("127.0.0.1:0", "session-close", nil, nil, nil, &stubEmitter{})
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+
+	client, err := net.Dial("tcp", strings.TrimPrefix(proxyURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+
+	connectReq := "CONNECT " + upstream.Addr().String() + " HTTP/1.1\r\nHost: " + upstream.Addr().String() + "\r\n\r\n"
+	if _, err := io.WriteString(client, connectReq); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(client)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if !strings.Contains(statusLine, "200") {
+		t.Fatalf("CONNECT status = %q, want 200", statusLine)
+	}
+	for {
+		header, readErr := br.ReadString('\n')
+		if readErr != nil {
+			t.Fatalf("read CONNECT headers: %v", readErr)
+		}
+		if header == "\r\n" || header == "\n" {
+			break
+		}
+	}
+
+	select {
+	case upConn := <-upCh:
+		defer upConn.Close()
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream never accepted the tunnelled dial")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Proxy.Close did not return with an idle CONNECT tunnel open")
 	}
 }
 

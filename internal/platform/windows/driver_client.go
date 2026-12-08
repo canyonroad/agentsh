@@ -239,12 +239,11 @@ func (c *DriverClient) Disconnect() error {
 	}
 
 	close(c.stopChan)
-	c.wg.Wait()
-
 	if c.port != 0 {
 		windows.CloseHandle(c.port)
 		c.port = 0
 	}
+	c.wg.Wait()
 
 	c.connected.Store(false)
 	c.stopChan = make(chan struct{})
@@ -310,6 +309,9 @@ func (c *DriverClient) messageLoop() {
 			default:
 				continue
 			}
+		}
+		if bytesReturned == 0 {
+			continue
 		}
 
 		// Handle message

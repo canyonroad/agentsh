@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/pathutil"
 	"github.com/agentsh/agentsh/internal/platform"
 	"github.com/google/uuid"
 	"github.com/winfsp/cgofuse/fuse"
@@ -28,6 +29,29 @@ func (f *fuseFS) realPath(path string) string {
 		return f.realRoot
 	}
 	return filepath.Join(f.realRoot, path)
+}
+
+func (f *fuseFS) escapesRealRoot(path string, mustExist bool) bool {
+	root, err := filepath.EvalSymlinks(f.realRoot)
+	if err != nil {
+		return true
+	}
+	if !mustExist {
+		// Split preserves .. until EvalSymlinks resolves preceding symlinks.
+		parent, leaf := filepath.Split(path)
+		resolvedParent, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return true
+		}
+		path = filepath.Join(resolvedParent, leaf)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return !pathutil.IsRealPathUnder(path, root)
+		} else if err != nil {
+			return true
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	return err != nil || !pathutil.IsRealPathUnder(resolved, root)
 }
 
 // checkPolicy checks the policy for a file operation.
@@ -211,6 +235,10 @@ func (f *fuseFS) Open(path string, flags int) (int, uint64) {
 	if flags&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_TRUNC) != 0 {
 		operation = platform.FileOpWrite
 	}
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(f.realPath(path), true) {
+		f.emitEvent("file_open", virtPath, operation, platform.DecisionDeny, true)
+		return -fuse.EACCES, 0
+	}
 
 	decision, approvalID := f.checkPolicy(path, operation)
 	if decision == platform.DecisionDeny {
@@ -239,6 +267,10 @@ func (f *fuseFS) Open(path string, flags int) (int, uint64) {
 
 func (f *fuseFS) Create(path string, flags int, mode uint32) (int, uint64) {
 	virtPath := f.virtPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(f.realPath(path), false) {
+		f.emitEvent("file_create", virtPath, platform.FileOpCreate, platform.DecisionDeny, true)
+		return -fuse.EACCES, 0
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
@@ -432,6 +464,19 @@ func (f *fuseFS) Chmod(path string, mode uint32) int {
 
 func (f *fuseFS) Symlink(target string, newpath string) int {
 	virtPath := f.virtPath(newpath)
+	realPath := f.realPath(newpath)
+	if f.cfg.SymlinkEscapeDeny {
+		parent := filepath.Dir(realPath)
+		realTarget := target
+		if !filepath.IsAbs(realTarget) {
+			// Join would collapse .. before resolving the target's symlinks.
+			realTarget = parent + string(filepath.Separator) + realTarget
+		}
+		if f.escapesRealRoot(parent, true) || f.escapesRealRoot(realTarget, false) {
+			f.emitEvent("symlink_create", virtPath, platform.FileOpCreate, platform.DecisionDeny, true)
+			return -fuse.EACCES
+		}
+	}
 
 	decision, approvalID := f.checkPolicy(newpath, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
@@ -440,7 +485,6 @@ func (f *fuseFS) Symlink(target string, newpath string) int {
 	}
 	f.emitEvent("symlink_create", virtPath, platform.FileOpCreate, decision, false, approvalID)
 
-	realPath := f.realPath(newpath)
 	if err := os.Symlink(target, realPath); err != nil {
 		return toErrno(err)
 	}

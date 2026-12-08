@@ -15,6 +15,7 @@ type mockProvider struct {
 	capabilities []FindingType
 	findings     []Finding
 	err          error
+	partial      bool // set Metadata.Partial while returning a nil error
 }
 
 func (m *mockProvider) Name() string                { return m.name }
@@ -28,6 +29,7 @@ func (m *mockProvider) CheckBatch(_ context.Context, _ CheckRequest) (*CheckResp
 		Findings: m.findings,
 		Metadata: ResponseMetadata{
 			Duration: 50 * time.Millisecond,
+			Partial:  m.partial,
 		},
 	}, nil
 }

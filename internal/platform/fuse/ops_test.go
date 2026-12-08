@@ -6,6 +6,10 @@ package fuse
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -379,5 +383,215 @@ func TestCheckPolicy_TwoApprovalsSamePathKeepOwnIDs(t *testing.T) {
 	_, id2 := fs.checkPolicy("/.env", platform.FileOpWrite)
 	if id1 == "" || id2 == "" || id1 == id2 {
 		t.Fatalf("ids = %q, %q; want two distinct ids", id1, id2)
+	}
+}
+
+func TestSymlinkEscapeDeny_RejectsOutsideTarget(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	outside := filepath.Join(parent, "outside")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:        root,
+		SymlinkEscapeDeny: true,
+	}})
+
+	for name, target := range map[string]string{
+		"absolute": filepath.Join(outside, "secret"),
+		"relative": filepath.Join("..", "outside", "secret"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := fs.Symlink(target, "/"+name); got != -fuse.EACCES {
+				t.Fatalf("Symlink(%q) = %d, want EACCES", target, got)
+			}
+		})
+	}
+}
+
+func TestSymlinkEscapeDeny_RejectsOpenAndCreateThroughOutsideLink(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	outside := filepath.Join(parent, "outside")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "secret")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:        root,
+		SymlinkEscapeDeny: true,
+	}})
+
+	if got, _ := fs.Open("/escape", os.O_RDONLY); got != -fuse.EACCES {
+		t.Fatalf("Open through escaping symlink = %d, want EACCES", got)
+	}
+	if got, _ := fs.Create("/escape", os.O_RDWR, 0o600); got != -fuse.EACCES {
+		t.Fatalf("Create through escaping symlink = %d, want EACCES", got)
+	}
+}
+
+func newSymlinkEscapeTestFS(t *testing.T) (*fuseFS, string, string) {
+	t.Helper()
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	outside := filepath.Join(parent, "outside")
+	for _, dir := range []string{root, outside} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:        root,
+		SymlinkEscapeDeny: true,
+	}}), root, outside
+}
+
+func TestSymlinkEscapeDeny_CreateRequiresResolvedParentAndLeaf(t *testing.T) {
+	fs, root, outside := newSymlinkEscapeTestFS(t)
+	inside := filepath.Join(root, "inside")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"inside-parent":    inside,
+		"outside-parent":   outside,
+		"dangling-outside": filepath.Join(outside, "new"),
+		"dangling-inside":  filepath.Join(inside, "missing"),
+		"loop":             filepath.Join(root, "loop"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		path  string
+		allow bool
+	}{
+		{"new_file", filepath.Join("inside", "new"), true},
+		{"in_root_parent_symlink", filepath.Join("inside-parent", "another"), true},
+		{"dangling_outside_leaf", "dangling-outside", false},
+		{"dangling_inside_leaf", "dangling-inside", false},
+		{"outside_parent", filepath.Join("outside-parent", "new"), false},
+		{"missing_parent", filepath.Join("missing", "new"), false},
+		{"non_directory_parent", filepath.Join("file", "new"), false},
+		{"symlink_loop", "loop", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := string(filepath.Separator) + tt.path
+			got, fh := fs.Create(path, os.O_RDWR, 0o600)
+			if got == 0 {
+				defer fs.Release(path, fh)
+			}
+			want := -fuse.EACCES
+			if tt.allow {
+				want = 0
+			}
+			if got != want {
+				t.Fatalf("Create(%q) = %d, want %d", path, got, want)
+			}
+		})
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
+		t.Fatalf("outside file was created: %v", err)
+	}
+}
+
+func TestEscapesRealRoot_RejectsUnresolvedRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "missing")
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{SourcePath: root}})
+	if !fs.escapesRealRoot(filepath.Join(root, "new"), false) {
+		t.Fatal("unresolved root must fail closed")
+	}
+}
+
+func TestEscapesRealRoot_RejectsPermissionErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX directory permissions")
+	}
+	fs, root, _ := newSymlinkEscapeTestFS(t)
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(locked, "existing")
+	if err := os.WriteFile(existing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	if _, err := os.Lstat(existing); !os.IsPermission(err) {
+		t.Skipf("directory permissions not enforced: %v", err)
+	}
+	for _, mustExist := range []bool{false, true} {
+		if !fs.escapesRealRoot(existing, mustExist) {
+			t.Errorf("permission error must fail closed (mustExist=%v)", mustExist)
+		}
+	}
+	if !fs.escapesRealRoot(filepath.Join(locked, "new"), false) {
+		t.Error("unresolved parent must fail closed")
+	}
+}
+
+func TestSymlinkEscapeDeny_ChecksDestinationParent(t *testing.T) {
+	fs, root, outside := newSymlinkEscapeTestFS(t)
+	if err := os.Symlink(outside, filepath.Join(root, "exit")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "target")
+	if got := fs.Symlink(target, filepath.Join(string(filepath.Separator), "exit", "new")); got != -fuse.EACCES {
+		t.Fatalf("Symlink through outside destination parent = %d, want EACCES", got)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "new")); !os.IsNotExist(err) {
+		t.Fatalf("outside symlink was created: %v", err)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "inside")); err != nil {
+		t.Fatal(err)
+	}
+	if got := fs.Symlink("target", filepath.Join(string(filepath.Separator), "inside", "new")); got != 0 {
+		t.Fatalf("Symlink through in-root destination parent = %d, want success", got)
+	}
+	if got, err := os.Readlink(filepath.Join(root, "new")); err != nil || got != "target" {
+		t.Fatalf("in-root symlink target = %q, %v; want target", got, err)
+	}
+}
+
+func TestSymlinkEscapeDeny_PreservesTargetTraversal(t *testing.T) {
+	fs, root, _ := newSymlinkEscapeTestFS(t)
+	if err := os.Symlink(".", filepath.Join(root, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	// Keep .. uncleaned so the OS resolves dir's symlink first.
+	relative := strings.Join([]string{"dir", "..", "outside"}, string(filepath.Separator))
+	for name, target := range map[string]string{
+		"relative": relative,
+		"absolute": root + string(filepath.Separator) + relative,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := fs.Symlink(target, filepath.Join(string(filepath.Separator), name)); got != -fuse.EACCES {
+				t.Fatalf("Symlink(%q) = %d, want EACCES", target, got)
+			}
+		})
 	}
 }

@@ -33,6 +33,13 @@ type Request struct {
 	Fields    map[string]any `json:"fields,omitempty"`
 }
 
+func (r Request) displayTarget() string {
+	if path2, ok := r.Fields["path2"].(string); r.Kind == "file" && ok && path2 != "" {
+		return r.Target + " -> " + path2
+	}
+	return r.Target
+}
+
 type Resolution struct {
 	Approved bool      `json:"approved"`
 	Reason   string    `json:"reason,omitempty"`
@@ -371,7 +378,7 @@ func (m *Manager) promptTTY(ctx context.Context, req Request) (Resolution, error
 	a, b := challenge()
 	fmt.Fprintf(f, "\n=== APPROVAL REQUIRED ===\n")
 	fmt.Fprintf(f, "ID: %s\nSession: %s\nCommand: %s\nKind: %s\nTarget: %s\nRule: %s\nMessage: %s\n",
-		req.ID, req.SessionID, req.CommandID, req.Kind, req.Target, req.Rule, req.Message)
+		req.ID, req.SessionID, req.CommandID, req.Kind, req.displayTarget(), req.Rule, req.Message)
 
 	answer, err := readLineCtx(fmt.Sprintf("To approve, solve: %d + %d = ?\n> ", a, b))
 	if err != nil {
@@ -456,7 +463,7 @@ func (m *Manager) promptTOTP(ctx context.Context, req Request) (Resolution, erro
 	// Display approval request
 	fmt.Fprintf(f, "\n=== APPROVAL REQUIRED (TOTP) ===\n")
 	fmt.Fprintf(f, "Session: %s\nCommand: %s\nKind: %s\nTarget: %s\nRule: %s\nMessage: %s\n\n",
-		req.SessionID, req.CommandID, req.Kind, req.Target, req.Rule, req.Message)
+		req.SessionID, req.CommandID, req.Kind, req.displayTarget(), req.Rule, req.Message)
 
 	// Prompt for TOTP code
 	code, err := readLineCtx("Enter 6-digit TOTP code: ")

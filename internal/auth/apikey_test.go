@@ -36,7 +36,7 @@ func TestLoadAPIKeysDefaultsAndRoles(t *testing.T) {
 	}{
 		{"AAA", "admin"},
 		{"BBB", "approver"},
-		{"CCC", "admin"}, // defaults to admin when role empty
+		{"CCC", "agent"}, // defaults to agent when role empty
 	}
 	for _, tt := range tests {
 		if !auth.IsAllowed(tt.key) {

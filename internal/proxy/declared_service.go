@@ -299,9 +299,13 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 	// audit BodySize/BodyHash integrity stamp.
 	var storedBody []byte
 	if r.Body != nil {
-		b, err := io.ReadAll(r.Body)
+		b, err := readBodyLimited(r.Body)
 		if err != nil {
-			http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			if errors.Is(err, errBodyTooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "read request body: "+err.Error(), status)
 			return
 		}
 		storedBody = b
@@ -457,7 +461,7 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 	// by real API responses (not model streams), so buffering is
 	// acceptable. Spec §6 explicitly requires the body be logged,
 	// which rules out pass-through streaming in v1.
-	respBody, readErr := io.ReadAll(resp.Body)
+	respBody, readErr := readBodyLimited(resp.Body)
 	if readErr != nil {
 		http.Error(w, "read upstream response: "+readErr.Error(), http.StatusBadGateway)
 		return

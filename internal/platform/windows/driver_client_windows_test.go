@@ -7,7 +7,43 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestDriverClient_DisconnectClosesPortBeforeWaiting(t *testing.T) {
+	var readHandle, writeHandle windows.Handle
+	if err := windows.CreatePipe(&readHandle, &writeHandle, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(writeHandle)
+
+	client := NewDriverClient()
+	client.port = readHandle
+	client.connected.Store(true)
+	client.wg.Add(1)
+	go func() {
+		defer client.wg.Done()
+		for {
+			if _, err := windows.GetFileType(readHandle); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- client.Disconnect() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Disconnect returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Disconnect waited for the message loop before closing the port")
+	}
+}
 
 func TestDriverClient_RegistryPolicyHandler(t *testing.T) {
 	handlerCalled := false

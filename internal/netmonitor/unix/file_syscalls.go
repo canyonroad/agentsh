@@ -29,11 +29,12 @@ func isFileSyscall(nr int32) bool {
 	switch nr {
 	case unix.SYS_OPENAT, unix.SYS_OPENAT2,
 		unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMODAT, unix.SYS_FCHOWNAT,
+		unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
 		unix.SYS_READLINKAT, unix.SYS_MKNODAT,
-		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE:
+		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return true
 	default:
 		return isLegacyFileSyscall(nr)
@@ -95,7 +96,8 @@ func shouldFallbackToContinue(nr int32, flags uint32, resolveFlags uint64) bool 
 	if nr == unix.SYS_OPENAT2 {
 		return true
 	}
-	if flags&unix.O_TMPFILE == unix.O_TMPFILE {
+	// Let the kernel enforce O_NOFOLLOW on the original leaf, not a resolved target.
+	if flags&unix.O_NOFOLLOW != 0 || flags&unix.O_TMPFILE == unix.O_TMPFILE {
 		return true
 	}
 	// If the child passed flags the supervisor can't replicate, fall back
@@ -119,7 +121,8 @@ type FileArgs struct {
 	PathPtr2      uint64
 
 	// For openat2: pointer to open_how struct in tracee memory.
-	HowPtr uint64
+	HowPtr       uint64
+	ResolveFlags uint64
 
 	// HasFdPath means Arg0 is a file descriptor whose path must be resolved
 	// from /proc/<pid>/fd/<n> (ftruncate), not a path pointer.
@@ -165,8 +168,8 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 			Mode:    uint32(args.Arg2),
 		}
 
-	case unix.SYS_RENAMEAT2:
-		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags)
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
+		// renameat(2)(olddirfd, oldpath, newdirfd, newpath[, flags])
 		return FileArgs{
 			Dirfd:         int32(args.Arg0),
 			PathPtr:       args.Arg1,
@@ -222,13 +225,21 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1}
 	case unix.SYS_MKNODAT:
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Mode: uint32(args.Arg2)}
+	case unix.SYS_UTIMENSAT:
+		// futimens uses utimensat(fd, NULL, times, 0), without AT_EMPTY_PATH.
+		if args.Arg1 == 0 {
+			return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0), Flags: uint32(args.Arg3)}
+		}
+		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Flags: uint32(args.Arg3)}
+	case unix.SYS_SETXATTR:
+		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
 
 	case unix.SYS_TRUNCATE:
 		// truncate(path, length) — no dirfd, follows symlinks.
 		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
 
-	case unix.SYS_FTRUNCATE:
-		// ftruncate(fd, length) — the fd carries the path.
+	case unix.SYS_FTRUNCATE, unix.SYS_FCHMOD, unix.SYS_FCHOWN:
+		// These syscalls operate on the file named by fd.
 		return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0)}
 
 	default:
@@ -265,9 +276,9 @@ func readOpenHow(pid int, howPtr uint64) (flags uint64, mode uint64, err error) 
 // readOpenHowWithFallback is like readOpenHow but falls back to /proc/<pid>/mem
 // when ProcessVMReadv fails. Use when openat2 flag parsing must succeed to
 // evaluate file policy (deny rules cannot be checked without knowing the flags).
-func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64, err error) {
+func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64, resolve uint64, err error) {
 	if howPtr == 0 {
-		return 0, 0, ErrNullPtr
+		return 0, 0, 0, ErrNullPtr
 	}
 
 	var buf [24]byte
@@ -278,13 +289,14 @@ func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64,
 	if err != nil || n != 24 {
 		n, ferr := readProcMemStrict(pid, howPtr, buf[:])
 		if ferr != nil || n != 24 {
-			return 0, 0, fmt.Errorf("%w: open_how: process_vm_readv: %v, /proc/mem: %v", ErrReadMemory, err, ferr)
+			return 0, 0, 0, fmt.Errorf("%w: open_how: process_vm_readv: %v, /proc/mem: %v", ErrReadMemory, err, ferr)
 		}
 	}
 
 	flags = *(*uint64)(unsafe.Pointer(&buf[0]))
 	mode = *(*uint64)(unsafe.Pointer(&buf[8]))
-	return flags, mode, nil
+	resolve = *(*uint64)(unsafe.Pointer(&buf[16]))
+	return flags, mode, resolve, nil
 }
 
 // readOpenHowResolve reads only the resolve field (offset 16) from the
@@ -332,15 +344,15 @@ func syscallToOperation(nr int32, flags uint32) string {
 
 	case unix.SYS_MKDIRAT:
 		return "mkdir"
-	case unix.SYS_RENAMEAT2:
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		return "rename"
 	case unix.SYS_LINKAT:
 		return "link"
 	case unix.SYS_SYMLINKAT:
 		return "symlink"
-	case unix.SYS_FCHMODAT:
+	case unix.SYS_FCHMOD, unix.SYS_FCHMODAT:
 		return "chmod"
-	case unix.SYS_FCHOWNAT:
+	case unix.SYS_FCHOWN, unix.SYS_FCHOWNAT:
 		return "chown"
 	case unix.SYS_STATX, unix.SYS_NEWFSTATAT:
 		return "stat"
@@ -350,7 +362,7 @@ func syscallToOperation(nr int32, flags uint32) string {
 		return "readlink"
 	case unix.SYS_MKNODAT:
 		return "mknod"
-	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE:
+	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return "write"
 	default:
 		return legacySyscallToOperation(nr, flags)
@@ -368,14 +380,20 @@ func fileSyscallName(nr int32) string {
 		return "unlinkat"
 	case unix.SYS_MKDIRAT:
 		return "mkdirat"
+	case unix.SYS_RENAMEAT:
+		return "renameat"
 	case unix.SYS_RENAMEAT2:
 		return "renameat2"
 	case unix.SYS_LINKAT:
 		return "linkat"
 	case unix.SYS_SYMLINKAT:
 		return "symlinkat"
+	case unix.SYS_FCHMOD:
+		return "fchmod"
 	case unix.SYS_FCHMODAT:
 		return "fchmodat"
+	case unix.SYS_FCHOWN:
+		return "fchown"
 	case unix.SYS_FCHOWNAT:
 		return "fchownat"
 	case unix.SYS_STATX:
@@ -392,13 +410,17 @@ func fileSyscallName(nr int32) string {
 		return "truncate"
 	case unix.SYS_FTRUNCATE:
 		return "ftruncate"
+	case unix.SYS_UTIMENSAT:
+		return "utimensat"
+	case unix.SYS_SETXATTR:
+		return "setxattr"
 	default:
 		return legacyFileSyscallName(nr)
 	}
 }
 
 // resolveFileArgsPath resolves the subject path of a file syscall, using the fd
-// when the syscall carries one (ftruncate) instead of a path pointer.
+// when the syscall carries one (e.g. ftruncate or futimens) instead of a path pointer.
 func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 	if !fileArgs.HasFdPath {
 		return resolvePathAt(pid, fileArgs.Dirfd, fileArgs.PathPtr)
@@ -412,41 +434,218 @@ func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 // resolveTraceeSymlink follows symlinks in the tracee's filesystem view, so a
 // rule matches the inode the kernel actually touches. A path that does not
 // exist yet resolves through its parent, keeping the basename.
-func resolveTraceeSymlink(pid int, path string) string {
-	// Resolve the magic link itself first: EvalSymlinks("/proc/<pid>/root/...")
-	// can mis-handle it (gVisor), which would silently return the link path.
-	root, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/root")
+func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error) {
+	if !filepath.IsAbs(path) {
+		return path, nil
+	}
+	root, err := os.Readlink(filepath.Join(string(filepath.Separator), "proc", strconv.Itoa(pid), "root"))
 	if err != nil {
-		return path
+		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(root, path))
+	separator := string(filepath.Separator)
+	resolved := separator
+	pending := strings.Split(path, separator)
+	links := 0
+	allowMissing := true
+	for len(pending) > 0 {
+		component := pending[0]
+		pending = pending[1:]
+		switch component {
+		case "", ".":
+			continue
+		case "..":
+			// Pop only resolved components: a preceding symlink may have changed the parent.
+			resolved = filepath.Dir(resolved)
+			if _, err := os.Lstat(filepath.Join(root, resolved)); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if resolved == filepath.Join(separator, "proc") && (component == "self" || component == "thread-self") {
+			component = strconv.Itoa(pid)
+		}
+		next := filepath.Join(resolved, component)
+		info, err := os.Lstat(filepath.Join(root, next))
+		if err != nil {
+			if os.IsNotExist(err) && len(pending) == 0 && allowMissing {
+				return next, nil
+			}
+			return "", err
+		}
+		if len(pending) == 0 && !followLeaf {
+			return next, nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 40 {
+				return "", unix.ELOOP
+			}
+			target, err := os.Readlink(filepath.Join(root, next))
+			if err != nil {
+				return "", err
+			}
+			// shortcut: deny dangling leaves; resolve intended targets if symlink creates must be supported.
+			if len(pending) == 0 {
+				allowMissing = false
+			}
+			if filepath.IsAbs(target) {
+				resolved = separator
+			}
+			pending = append(strings.Split(target, separator), pending...)
+			continue
+		}
+		if len(pending) > 0 && !info.IsDir() {
+			return "", unix.ENOTDIR
+		}
+		resolved = next
+	}
+	return resolved, nil
+}
+
+func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
+	if isOpenSyscall(nr) {
+		return flags&unix.O_NOFOLLOW == 0 && flags&(unix.O_CREAT|unix.O_EXCL) != unix.O_CREAT|unix.O_EXCL &&
+			(nr != unix.SYS_OPENAT2 || resolveFlags&unix.RESOLVE_NO_SYMLINKS == 0)
+	}
+	switch nr {
+	case unix.SYS_READLINKAT:
+		return false
+	case unix.SYS_LINKAT:
+		return flags&unix.AT_SYMLINK_FOLLOW != 0
+	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2, unix.SYS_FCHOWNAT, unix.SYS_UTIMENSAT:
+		return flags&unix.AT_SYMLINK_NOFOLLOW == 0
+	}
+	switch syscallToOperation(nr, flags) {
+	case "delete", "rmdir", "rename", "link", "mkdir", "mknod", "symlink":
+		return false
+	default:
+		return true
+	}
+}
+
+// resolveOpenat2Path uses a side-effect-free kernel lookup so RESOLVE_* policy
+// subjects obey the same dirfd root, mount and symlink constraints as the tracee.
+func resolveOpenat2Path(pid int, fileArgs FileArgs) (string, error) {
+	path, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
 	if err != nil {
-		// Nonexistent target (create): resolve the parent, keep the basename.
-		dir, base := filepath.Split(path)
-		if dir == "" {
-			return path
+		return "", err
+	}
+	separator := string(filepath.Separator)
+	proc := filepath.Join(separator, "proc", strconv.Itoa(pid))
+	root, err := os.Readlink(filepath.Join(proc, "root"))
+	if err != nil {
+		return "", err
+	}
+	if root != separator && fileArgs.ResolveFlags&(unix.RESOLVE_IN_ROOT|unix.RESOLVE_BENEATH) == 0 {
+		return "", fmt.Errorf("cannot replicate unrooted openat2 lookup in tracee root %q", root)
+	}
+	anchor := filepath.Join(proc, "cwd")
+	if filepath.IsAbs(path) && fileArgs.ResolveFlags&unix.RESOLVE_IN_ROOT == 0 {
+		anchor = filepath.Join(proc, "root")
+	} else if fileArgs.Dirfd != unix.AT_FDCWD {
+		anchor = filepath.Join(proc, "fd", strconv.Itoa(int(fileArgs.Dirfd)))
+	}
+	dirfd, err := unix.Open(anchor, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(dirfd)
+	how := &unix.OpenHow{Flags: uint64(unix.O_PATH | unix.O_CLOEXEC | int(fileArgs.Flags&unix.O_NOFOLLOW)), Resolve: fileArgs.ResolveFlags}
+	resolvedFD, err := unix.Openat2(dirfd, path, how)
+	var leaf string
+	if err == unix.ENOENT {
+		// A missing create leaf is valid, but a dangling symlink must not be
+		// mistaken for a new entry at the link's pathname.
+		how.Flags |= unix.O_NOFOLLOW
+		probe, probeErr := unix.Openat2(dirfd, path, how)
+		if probeErr == nil {
+			unix.Close(probe)
+			return "", fmt.Errorf("openat2 dangling leaf %q", path)
 		}
-		rdir, derr := filepath.EvalSymlinks(filepath.Join(root, filepath.Clean(dir)))
-		if derr != nil {
-			return path
+		if probeErr != unix.ENOENT {
+			return "", probeErr
 		}
-		resolved = filepath.Join(rdir, base)
+		var parent string
+		parent, leaf = filepath.Split(path)
+		if leaf == "" {
+			return "", err
+		}
+		if parent == "" {
+			parent = "."
+		}
+		how.Flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC
+		resolvedFD, err = unix.Openat2(dirfd, parent, how)
 	}
-	if !strings.HasPrefix(resolved, root) {
-		return path
+	if err != nil {
+		return "", err
 	}
-	// Keep the tracee-absolute form: "/" + "etc/x" must stay "/etc/x", since a
-	// non-absolute path is allowed without evaluation by the file handler.
-	rel := strings.TrimPrefix(resolved, root)
-	if !strings.HasPrefix(rel, "/") {
-		rel = "/" + rel
+	defer unix.Close(resolvedFD)
+	resolved, err := os.Readlink(filepath.Join(separator, "proc", "self", "fd", strconv.Itoa(resolvedFD)))
+	if err != nil {
+		return "", err
 	}
-	return rel
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+separator) {
+		return "", fmt.Errorf("openat2 subject %q escapes tracee root %q", resolved, root)
+	}
+	return filepath.Join(separator, rel, leaf), nil
+}
+
+func fileSyscallAllowsEmptyPath(nr int32, flags uint32) bool {
+	switch nr {
+	case unix.SYS_READLINKAT:
+		return true // readlinkat supports an empty pathname without AT_EMPTY_PATH.
+	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
+		unix.SYS_FCHOWNAT, unix.SYS_LINKAT, unix.SYS_UTIMENSAT:
+		return flags&unix.AT_EMPTY_PATH != 0
+	default:
+		return false
+	}
+}
+
+func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {
+	if syscall == unix.SYS_OPENAT2 && fileArgs.ResolveFlags != 0 {
+		resolved, err := resolveOpenat2Path(pid, fileArgs)
+		return resolved, "", false, err
+	}
+	descriptorPath := fileArgs.HasFdPath
+	if !descriptorPath && fileSyscallAllowsEmptyPath(syscall, fileArgs.Flags) {
+		name, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
+		if err != nil {
+			return "", "", false, err
+		}
+		if name == "" {
+			var err error
+			path, err = resolveFileArgsPath(pid, FileArgs{HasFdPath: true, FdPath: fileArgs.Dirfd})
+			if err != nil {
+				return "", "", false, err
+			}
+			descriptorPath = true
+		}
+	}
+	// Descriptor operations already name an inode, even an O_PATH symlink inode.
+	resolved := path
+	if !descriptorPath {
+		var err error
+		resolved, err = resolveTraceeSymlink(pid, path, fileSyscallFollowsLeaf(syscall, fileArgs.Flags, fileArgs.ResolveFlags))
+		if err != nil {
+			return "", "", false, err
+		}
+	}
+	symlinkSnapshot := syscall == unix.SYS_TRUNCATE && resolved != path
+	if path2 == "" {
+		return resolved, "", symlinkSnapshot, nil
+	}
+	resolved2, err := resolveTraceeSymlink(pid, path2, false)
+	if err != nil {
+		return "", "", false, err
+	}
+	return resolved, resolved2, symlinkSnapshot, nil
 }
 
 // resolvePathAt reads a path string from tracee memory and resolves it
-// relative to the given dirfd. If the path is absolute, it is cleaned
-// and returned directly. If relative, it is resolved against:
+// relative to the given dirfd, preserving components for symlink traversal.
+// If relative, it is resolved against:
 //   - /proc/<pid>/cwd when dirfd == AT_FDCWD (-100)
 //   - /proc/<pid>/fd/<dirfd> otherwise
 func resolvePathAt(pid int, dirfd int32, pathPtr uint64) (string, error) {
@@ -472,9 +671,9 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 		return "", fmt.Errorf("read path from tracee: %w", err)
 	}
 
-	// Absolute path: clean and return
+	// Do not clean before symlink traversal: link/.. need not name its lexical parent.
 	if filepath.IsAbs(path) {
-		return filepath.Clean(path), nil
+		return path, nil
 	}
 
 	// Relative path: resolve against dirfd
@@ -484,7 +683,7 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 		if err != nil {
 			return "", fmt.Errorf("resolve cwd for pid %d: %w", pid, err)
 		}
-		return filepath.Clean(filepath.Join(cwd, path)), nil
+		return cwd + string(filepath.Separator) + path, nil
 	}
 
 	// Resolve relative to dirfd
@@ -492,7 +691,7 @@ func resolvePathAtImpl(pid int, dirfd int32, pathPtr uint64, useFallback bool) (
 	if err != nil {
 		return "", fmt.Errorf("resolve fd %d for pid %d: %w", dirfd, pid, err)
 	}
-	return filepath.Clean(filepath.Join(dirPath, path)), nil
+	return dirPath + string(filepath.Separator) + path, nil
 }
 
 // resolveProcFD detects and resolves /proc/self/fd/N, /proc/thread-self/fd/N,
@@ -560,7 +759,7 @@ func resolveProcFD(pid int, path string) (string, bool) {
 		if err != nil || !fi.IsDir() {
 			return path, false
 		}
-		target = filepath.Clean(target + suffix)
+		target += suffix // Preserve unresolved symlink/.. components.
 	}
 	return target, true
 }

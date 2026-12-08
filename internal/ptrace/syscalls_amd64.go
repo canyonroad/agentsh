@@ -7,7 +7,7 @@ import "golang.org/x/sys/unix"
 func isLegacyFileSyscall(nr int) bool {
 	switch nr {
 	case unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK, unix.SYS_RENAME,
-		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_LINK,
+		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_LINK,
 		unix.SYS_SYMLINK, unix.SYS_CHMOD, unix.SYS_CHOWN:
 		return true
 	}
@@ -17,7 +17,7 @@ func isLegacyFileSyscall(nr int) bool {
 func legacyFileSyscalls() []int {
 	return []int{
 		unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK, unix.SYS_RENAME,
-		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_LINK,
+		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_LINK,
 		unix.SYS_SYMLINK, unix.SYS_CHMOD, unix.SYS_CHOWN,
 	}
 }
@@ -27,7 +27,8 @@ func legacyFileSyscalls() []int {
 func legacyFilePathArgIndex(nr int) int {
 	switch nr {
 	case unix.SYS_OPEN, unix.SYS_CREAT, unix.SYS_UNLINK,
-		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_CHMOD, unix.SYS_CHOWN:
+		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD,
+		unix.SYS_CHMOD, unix.SYS_CHOWN:
 		return 0
 	case unix.SYS_RENAME:
 		return 0 // oldpath; newpath is arg1

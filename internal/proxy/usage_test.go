@@ -2,6 +2,8 @@
 package proxy
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -509,25 +511,62 @@ func TestExtractSSEUsage_MultiLineOpenAI(t *testing.T) {
 	}
 }
 
-func TestParseSSEEvents(t *testing.T) {
-	body := []byte(
-		": comment\n" +
-			"event: foo\n" +
-			"data: line1\n" +
-			"data: line2\n" +
-			"\n" +
-			"data: single\n" +
-			"\n",
-	)
+func TestSSEUsageExtractor_ChunkBoundaries(t *testing.T) {
+	for _, dialect := range []Dialect{DialectAnthropic, DialectOpenAI} {
+		body := ": comment\r\n\r\n" +
+			"event: message_start\r\n" +
+			`data: {"type":"message_start",` + "\r\n" +
+			`data: "message":{"usage":{"input_tokens":99,"output_tokens":0}}}` + "\r\n\r\n" +
+			`data:{"type":"message_delta","usage":{"output_tokens":10}}` + "\n\n" +
+			`data:{"type":"message_delta","usage":{"output_tokens":33}}`
+		if dialect == DialectOpenAI {
+			body = ": comment\r\n\r\n" +
+				`data: {"choices":[],` + "\r\n" +
+				`data: "usage":{"prompt_tokens":99,"completion_tokens":33}}` + "\r\n\r\n" +
+				"data: [DONE]"
+		}
+		for _, chunkSize := range []int{1, 2, 7, 64, len(body)} {
+			t.Run(fmt.Sprintf("%s/chunk_%d", dialect, chunkSize), func(t *testing.T) {
+				extractor := sseUsageExtractor{dialect: dialect}
+				for pos := 0; pos < len(body); pos += chunkSize {
+					chunk := body[pos:min(pos+chunkSize, len(body))]
+					n, err := extractor.Write([]byte(chunk))
+					if err != nil || n != len(chunk) {
+						t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(chunk))
+					}
+				}
+				extractor.finish()
+				want := Usage{InputTokens: 99, OutputTokens: 33, HasUsage: true}
+				if extractor.usage != want {
+					t.Errorf("usage = %+v, want %+v", extractor.usage, want)
+				}
+			})
+		}
+	}
+}
 
-	events := parseSSEEvents(body)
-	if len(events) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(events))
-	}
-	if string(events[0]) != "line1\nline2" {
-		t.Errorf("event[0] = %q, want %q", events[0], "line1\nline2")
-	}
-	if string(events[1]) != "single" {
-		t.Errorf("event[1] = %q, want %q", events[1], "single")
+func TestSSEUsageExtractor_OversizedEvent(t *testing.T) {
+	for _, multiline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multiline_%t", multiline), func(t *testing.T) {
+			extractor := sseUsageExtractor{dialect: DialectOpenAI}
+			chunk := []byte(strings.Repeat("x", 1024))
+			_, _ = extractor.Write([]byte("data: "))
+			for n := 0; n <= maxBufferedBodyBytes/len(chunk); n++ {
+				_, _ = extractor.Write(chunk)
+				if multiline {
+					_, _ = extractor.Write([]byte("\ndata: "))
+				}
+				if len(extractor.line) > maxBufferedBodyBytes || len(extractor.data) > maxBufferedBodyBytes {
+					t.Fatal("usage capture grew past the event limit")
+				}
+			}
+			_, _ = extractor.Write([]byte("\n\n" +
+				`data: {"usage":{"prompt_tokens":99,"completion_tokens":33}}` + "\n\n"))
+			extractor.finish()
+			want := Usage{InputTokens: 99, OutputTokens: 33, HasUsage: true}
+			if extractor.usage != want {
+				t.Errorf("usage after oversized event = %+v, want %+v", extractor.usage, want)
+			}
+		})
 	}
 }

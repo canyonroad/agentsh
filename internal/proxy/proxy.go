@@ -28,6 +28,28 @@ import (
 // This prevents fail-open bypass by providers/stream modes that omit usage.
 const tpmFallbackTokenCharge = 200
 
+// maxBufferedBodyBytes caps every request/response body the proxy buffers in
+// memory (LLM and declared-service paths, and the SSE log accumulator). A
+// multi-GB body from the agent or a compromised upstream would otherwise OOM
+// the supervisor process-wide. Bodies above the cap are refused instead of
+// read in full.
+const maxBufferedBodyBytes = 32 << 20
+
+// errBodyTooLarge reports a body that exceeded maxBufferedBodyBytes.
+var errBodyTooLarge = fmt.Errorf("body exceeds %d bytes", maxBufferedBodyBytes)
+
+// readBodyLimited reads r in full, up to maxBufferedBodyBytes.
+func readBodyLimited(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxBufferedBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBufferedBodyBytes {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
 // Config holds the proxy configuration using config package types.
 type Config struct {
 	// SessionID is the current session ID (set by agentsh).
@@ -373,9 +395,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var reqBody []byte
 	var dlpResult *DLPResult
 	if r.Body != nil {
-		body, err := io.ReadAll(r.Body)
+		body, err := readBodyLimited(r.Body)
 		if err != nil {
 			p.logger.Error("read request body", "error", err, "request_id", requestID)
+			if errors.Is(err, errBodyTooLarge) {
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "failed to read request body", http.StatusInternalServerError)
 			return
 		}
@@ -447,10 +473,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sseTransport := newSSEProxyTransport(
 		http.DefaultTransport,
 		w,
-		func(resp *http.Response, body []byte) {
-			// Log the response. MCP interception is handled inline by the
-			// SSEInterceptor (if configured), so this callback only logs.
-			p.logResponseDirect(requestID, sessionID, dialect, resp, body, startTime)
+		dialect,
+		func(resp *http.Response, body []byte, usage Usage) {
+			// Usage is extracted from the full stream, not the capped log body.
+			p.logResponseWithUsage(requestID, sessionID, resp, body, startTime, usage)
 		},
 	)
 
@@ -479,10 +505,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Read body for both logging and MCP interception.
 			var respBody []byte
 			if resp.Body != nil {
-				body, err := io.ReadAll(resp.Body)
+				body, err := readBodyLimited(resp.Body)
 				if err != nil {
 					p.logger.Error("read response body", "error", err, "request_id", requestID)
-					return nil
+					// Returning the error makes ReverseProxy answer 502 instead
+					// of forwarding a truncated body.
+					return err
 				}
 				respBody = body
 			}
@@ -585,7 +613,7 @@ func (p *Proxy) logResponse(requestID, sessionID string, dialect Dialect, resp *
 	// We must buffer it to put it back for the client
 	var respBody []byte
 	if resp.Body != nil {
-		body, err := io.ReadAll(resp.Body)
+		body, err := readBodyLimited(resp.Body)
 		if err != nil {
 			p.logger.Error("read response body", "error", err, "request_id", requestID)
 		} else {
@@ -598,7 +626,7 @@ func (p *Proxy) logResponse(requestID, sessionID string, dialect Dialect, resp *
 	p.logResponseDirect(requestID, sessionID, dialect, resp, respBody, startTime)
 }
 
-// logResponseDirect logs a response with a pre-read body (used for SSE streams).
+// logResponseDirect extracts usage and logs a fully buffered response.
 func (p *Proxy) logResponseDirect(requestID, sessionID string, dialect Dialect, resp *http.Response, respBody []byte, startTime time.Time) {
 	// Extract token usage from the response.
 	// Use Content-Type to detect SSE streams rather than body prefix heuristics.
@@ -608,7 +636,10 @@ func (p *Proxy) logResponseDirect(requestID, sessionID string, dialect Dialect, 
 	} else {
 		usage = ExtractUsage(respBody, dialect)
 	}
+	p.logResponseWithUsage(requestID, sessionID, resp, respBody, startTime, usage)
+}
 
+func (p *Proxy) logResponseWithUsage(requestID, sessionID string, resp *http.Response, respBody []byte, startTime time.Time, usage Usage) {
 	// Consume tokens from the TPM budget for rate limiting.
 	// When TPM is enabled but usage is absent/unparseable, apply a
 	// conservative fallback charge to prevent fail-open bypass.

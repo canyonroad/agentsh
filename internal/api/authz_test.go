@@ -71,6 +71,53 @@ func TestApprovalsEndpointsRequireApproverRole(t *testing.T) {
 	}
 }
 
+// A key file entry without a role must not gain approver/admin rights (#469).
+func TestRolelessAPIKeyIsNotApproverOrAdmin(t *testing.T) {
+	dir := t.TempDir()
+	keysPath := filepath.Join(dir, "keys.yaml")
+	if err := os.WriteFile(keysPath, []byte(`
+- id: roleless
+  key: sk-roleless
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{}
+	cfg.Auth.Type = "api_key"
+	cfg.Auth.APIKey.KeysFile = keysPath
+	cfg.Auth.APIKey.HeaderName = "X-API-Key"
+	cfg.Health.Path = "/health"
+	cfg.Health.ReadinessPath = "/ready"
+	cfg.Metrics.Enabled = false
+
+	apiKeyAuth, err := auth.LoadAPIKeys(keysPath, "X-API-Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := apiKeyAuth.RoleForKey("sk-roleless"); got != "agent" {
+		t.Fatalf("RoleForKey = %q, want agent", got)
+	}
+
+	sessions := session.NewManager(10)
+	engine, err := policy.NewEngine(&policy.Policy{Version: 1, Name: "test"}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(cfg, sessions, composite.New(nil, nil), engine, events.NewBroker(), apiKeyAuth, nil, nil, metrics.New(), nil, nil, nil)
+	h := app.Router()
+
+	// requireRoles("approver", "admin") and requireRoles("admin") must both reject it.
+	for _, path := range []string{"/api/v1/approvals", "/api/v1/policies"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", "sk-roleless")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("GET %s with roleless key: got %d, want 403", path, rr.Code)
+		}
+	}
+}
+
 func TestApprovalsEndpointsForbiddenWhenAuthDisabled(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Auth.Type = "none"

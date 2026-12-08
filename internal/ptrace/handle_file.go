@@ -26,9 +26,9 @@ func syscallToOperation(nr int, flags int) string {
 		return "delete"
 	case unix.SYS_MKDIRAT:
 		return "mkdir"
-	case unix.SYS_RENAMEAT2:
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		return "rename"
-	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE:
+	case unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return "write"
 	case unix.SYS_MKNODAT:
 		return "mknod"
@@ -36,9 +36,9 @@ func syscallToOperation(nr int, flags int) string {
 		return "link"
 	case unix.SYS_SYMLINKAT:
 		return "symlink"
-	case unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2:
+	case unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2:
 		return "chmod"
-	case unix.SYS_FCHOWNAT:
+	case unix.SYS_FCHOWN, unix.SYS_FCHOWNAT:
 		return "chown"
 	default:
 		return syscallToOperationLegacy(nr, flags)
@@ -379,9 +379,33 @@ func (t *Tracer) extractFileArgs(tid int, nr int, args [6]uint64) (path, path2 s
 		path, err = resolvePath(tid, unix.AT_FDCWD, rawPath)
 		return path, "", 0, err
 
-	case unix.SYS_FTRUNCATE:
-		// ftruncate(fd, length) — the fd names the file.
+	case unix.SYS_FTRUNCATE, unix.SYS_FCHMOD, unix.SYS_FCHOWN:
+		// These syscalls operate on the file named by fd.
 		path, err := resolveDirFD(tid, int(int32(args[0])))
+		return path, "", 0, err
+
+	case unix.SYS_SETXATTR:
+		rawPath, err := t.readString(tid, args[0], 4096)
+		if err != nil {
+			return "", "", 0, err
+		}
+		path, err = resolvePath(tid, unix.AT_FDCWD, rawPath)
+		return path, "", 0, err
+
+	case unix.SYS_UTIMENSAT:
+		dirfd := int(int32(args[0]))
+		rawPath, err := t.readString(tid, args[1], 4096)
+		if err != nil {
+			return "", "", 0, err
+		}
+		atFlags := int(int32(args[3]))
+		if rawPath == "" && atFlags&unix.AT_EMPTY_PATH != 0 {
+			path, err = resolveDirFD(tid, dirfd)
+		} else if atFlags&unix.AT_SYMLINK_NOFOLLOW != 0 {
+			path, err = resolvePathNoFollow(tid, dirfd, rawPath)
+		} else {
+			path, err = resolvePath(tid, dirfd, rawPath)
+		}
 		return path, "", 0, err
 
 	case unix.SYS_MKNODAT:
@@ -457,7 +481,7 @@ func (t *Tracer) extractFileArgs(tid int, nr int, args [6]uint64) (path, path2 s
 		}
 		return path, "", 0, err
 
-	case unix.SYS_RENAMEAT2:
+	case unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2:
 		oldDirfd := int(int32(args[0]))
 		oldPathPtr := args[1]
 		newDirfd := int(int32(args[2]))

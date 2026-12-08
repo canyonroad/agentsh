@@ -4,6 +4,7 @@
 package windows
 
 import (
+	"encoding/binary"
 	"syscall"
 	"unsafe"
 
@@ -79,6 +80,27 @@ type FILTER_MESSAGE_HEADER struct {
 	MessageId   uint64
 }
 
+func prepareReceivedMessage(messageBuffer []byte, bytesReturned *uint32) {
+	if bytesReturned != nil {
+		*bytesReturned = 0
+	}
+	filterHeaderSize := int(unsafe.Sizeof(FILTER_MESSAGE_HEADER{}))
+	const messageHeaderSize, messageSizeOffset = 16, 4
+	if len(messageBuffer) < filterHeaderSize+messageSizeOffset+4 {
+		return
+	}
+
+	// FILTER_MESSAGE_HEADER has no payload length; AGENTSH_MESSAGE_HEADER.Size follows it.
+	messageLength := binary.LittleEndian.Uint32(messageBuffer[filterHeaderSize+messageSizeOffset : filterHeaderSize+messageSizeOffset+4])
+	if messageLength < messageHeaderSize || messageLength > uint32(len(messageBuffer)-filterHeaderSize) {
+		return
+	}
+	copy(messageBuffer[:messageLength], messageBuffer[filterHeaderSize:filterHeaderSize+int(messageLength)])
+	if bytesReturned != nil {
+		*bytesReturned = messageLength
+	}
+}
+
 // filterGetMessage receives a message from the mini-filter driver
 func filterGetMessage(
 	port windows.Handle,
@@ -97,6 +119,7 @@ func filterGetMessage(
 	if r1 != 0 {
 		return e1
 	}
+	prepareReceivedMessage(messageBuffer, bytesReturned)
 	return nil
 }
 

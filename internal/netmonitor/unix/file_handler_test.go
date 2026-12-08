@@ -4,8 +4,10 @@ package unix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/agentsh/agentsh/pkg/types"
@@ -33,6 +35,17 @@ func (m *mockFilePolicy) CheckFile(path, operation string) FilePolicyDecision {
 // mockFileEmitter captures events for verification.
 type mockFileEmitter struct {
 	events []types.Event
+}
+
+type mockFileApprover struct {
+	approved bool
+	err      error
+	request  FileApprovalRequest
+}
+
+func (m *mockFileApprover) RequestFileApproval(_ context.Context, req FileApprovalRequest) (bool, error) {
+	m.request = req
+	return m.approved, m.err
 }
 
 func (m *mockFileEmitter) AppendEvent(_ context.Context, ev types.Event) error {
@@ -139,6 +152,102 @@ func TestFileHandler_DenyWithoutFUSE(t *testing.T) {
 	ev0 := emitter.events[0]
 	if ev0.EffectiveAction != "blocked" {
 		t.Errorf("expected EffectiveAction 'blocked', got %q", ev0.EffectiveAction)
+	}
+}
+
+func TestFileHandler_ApproveRequiresApproval(t *testing.T) {
+	policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		"/workspace/output.txt": {
+			Decision:          "approve",
+			EffectiveDecision: "approve",
+			Rule:              "approve-writes",
+			Message:           "confirm write",
+		},
+	}}
+	req := FileRequest{
+		PID:       1234,
+		Syscall:   int32(unix.SYS_OPENAT),
+		Path:      "/workspace/output.txt",
+		Operation: "write",
+		Flags:     unix.O_WRONLY,
+		SessionID: "sess-1",
+	}
+
+	tests := []struct {
+		name     string
+		approver *mockFileApprover
+		want     string
+	}{
+		{name: "nil manager denies", want: ActionDeny},
+		{name: "timeout denies", approver: &mockFileApprover{err: errors.New("timeout")}, want: ActionDeny},
+		{name: "rejection denies", approver: &mockFileApprover{}, want: ActionDeny},
+		{name: "approval allows", approver: &mockFileApprover{approved: true}, want: ActionContinue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewFileHandler(policy, nil, nil, true)
+			if tt.approver != nil {
+				h.SetApprover(tt.approver)
+			}
+			result, _ := h.HandleContext(context.Background(), req)
+			assert.Equal(t, tt.want, result.Action)
+			if tt.approver != nil {
+				assert.Equal(t, req.Path, tt.approver.request.Path)
+				assert.Equal(t, req.SessionID, tt.approver.request.SessionID)
+			}
+		})
+	}
+}
+
+func TestFileHandler_DualPathApprovalPreservesOperands(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source")
+	destination := filepath.Join(filepath.Dir(source), "destination")
+	for _, operation := range []string{"rename", "link"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, tt := range []struct {
+				name         string
+				source       string
+				destination  string
+				approvalPath string
+				rule         string
+				want         string
+			}{
+				{name: "source approval", source: "approve", destination: "allow", approvalPath: source, rule: "source-rule", want: ActionContinue},
+				{name: "destination approval", source: "allow", destination: "approve", approvalPath: destination, rule: "destination-rule", want: ActionContinue},
+				{name: "both approvals retain source rule", source: "approve", destination: "approve", approvalPath: source, rule: "source-rule", want: ActionContinue},
+				{name: "source deny wins", source: "deny", destination: "approve", want: ActionDeny},
+				{name: "destination deny wins", source: "approve", destination: "deny", want: ActionDeny},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+						source:      {Decision: tt.source, EffectiveDecision: tt.source, Rule: "source-rule", Message: "source message"},
+						destination: {Decision: tt.destination, EffectiveDecision: tt.destination, Rule: "destination-rule", Message: "destination message"},
+					}}
+					approver := &mockFileApprover{approved: true}
+					h := NewFileHandler(policy, nil, nil, true)
+					h.SetApprover(approver)
+					nr := int32(unix.SYS_RENAMEAT2)
+					if operation == "link" {
+						nr = int32(unix.SYS_LINKAT)
+					}
+					result, _ := h.HandleContext(context.Background(), FileRequest{
+						Path: source, Path2: destination, Operation: operation, Syscall: nr, SessionID: "session",
+					})
+					assert.Equal(t, tt.want, result.Action)
+					if tt.approvalPath == "" {
+						assert.Empty(t, approver.request)
+						return
+					}
+					assert.Equal(t, source, approver.request.Path)
+					assert.Equal(t, destination, approver.request.Path2)
+					assert.Equal(t, tt.approvalPath, approver.request.ApprovalPath)
+					assert.Equal(t, tt.rule, approver.request.Rule)
+					assert.Equal(t, policy.decisions[tt.approvalPath].Message, approver.request.Message)
+					assert.Equal(t, operation, approver.request.Operation)
+					assert.Equal(t, "session", approver.request.SessionID)
+				})
+			}
+		})
 	}
 }
 
@@ -596,51 +705,30 @@ func TestEmulationPath_ReadOnlyOpenat_CaughtByGuard(t *testing.T) {
 	// intercepted by isReadOnlyOpen → CONTINUE (never emulated via AddFD).
 }
 
-func TestEmulationPath_ResolvePathAtFailure_ReadVsWrite(t *testing.T) {
-	// Validates behavior when resolvePathAt fails (e.g., Yama ptrace_scope=1,
-	// server is not an ancestor of the tracee — common in `agentsh wrap` path
-	// because PR_SET_PTRACER does not inherit across fork()).
-	//
-	// When resolution fails, the emulated handler falls back to CONTINUE for
-	// ALL operations. If we can't resolve the path, we can't evaluate policy
-	// either way. Reads are obviously safe; writes are also allowed because
-	// the alternative (denying ALL child-process writes) makes the environment
-	// unusable while providing no real enforcement (reads are equally
-	// unmonitored). Other layers (Landlock, FUSE) handle enforcement when
-	// seccomp path resolution is unavailable.
-
-	t.Run("read_only_flags_fail_open", func(t *testing.T) {
-		// Typical read-only flags from dynamic linker / cat / ls
-		readFlags := []uint32{
-			uint32(unix.O_RDONLY),                    // plain read
-			uint32(unix.O_RDONLY | unix.O_CLOEXEC),   // shared library load
-			uint32(unix.O_RDONLY | unix.O_NONBLOCK),  // nonblocking read
-			uint32(unix.O_RDONLY | unix.O_DIRECTORY), // directory listing
-		}
-		for _, flags := range readFlags {
-			assert.True(t, isReadOnlyOpen(flags),
-				"flags 0x%x should be read-only", flags)
-			// forceContinue is false for these (not O_TMPFILE, emulable flags)
-			assert.False(t, shouldFallbackToContinue(unix.SYS_OPENAT, flags, 0),
-				"flags 0x%x: forceContinue should be false (enters emulation branch)", flags)
-		}
-	})
-
-	t.Run("write_flags_detected", func(t *testing.T) {
-		// Write-flagged opens are correctly classified as non-read-only.
-		// On resolvePathAt failure these also fall back to CONTINUE (not deny),
-		// because the handler can't evaluate policy without a resolved path.
-		writeFlags := []uint32{
-			uint32(unix.O_WRONLY), // write only
-			uint32(unix.O_RDWR),   // read-write
-			uint32(unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC), // truncating write
-			uint32(unix.O_WRONLY | unix.O_APPEND),               // append
-		}
-		for _, flags := range writeFlags {
-			assert.False(t, isReadOnlyOpen(flags),
-				"flags 0x%x should NOT be read-only", flags)
-		}
-	})
+func TestFileResolutionFailureResult(t *testing.T) {
+	tests := []struct {
+		name    string
+		syscall int32
+		flags   uint32
+		enforce bool
+		want    string
+	}{
+		{name: "read-only open continues", syscall: unix.SYS_OPENAT, flags: unix.O_RDONLY, enforce: true, want: ActionContinue},
+		{name: "stat continues", syscall: unix.SYS_STATX, enforce: true, want: ActionContinue},
+		{name: "write open denies", syscall: unix.SYS_OPENAT, flags: unix.O_WRONLY, enforce: true, want: ActionDeny},
+		{name: "unlink denies", syscall: unix.SYS_UNLINKAT, enforce: true, want: ActionDeny},
+		{name: "audit-only write continues", syscall: unix.SYS_OPENAT, flags: unix.O_WRONLY, enforce: false, want: ActionContinue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewFileHandler(nil, nil, nil, tt.enforce)
+			got := fileResolutionFailureResult(h, tt.syscall, FileArgs{Flags: tt.flags})
+			assert.Equal(t, tt.want, got.Action)
+			if tt.want == ActionDeny {
+				assert.Equal(t, int32(unix.EACCES), got.Errno)
+			}
+		})
+	}
 }
 
 // A symlink snapshot is denied while enforcing, but audit-only mode keeps its
@@ -662,5 +750,17 @@ func TestHandle_SymlinkSnapshot(t *testing.T) {
 	}
 	if ev == nil {
 		t.Fatal("audit-only mode returned no event")
+	}
+}
+
+func TestFileResolutionFailureResult_Openat2ResolveFlags(t *testing.T) {
+	for _, enforce := range []bool{false, true} {
+		h := NewFileHandler(nil, nil, nil, enforce)
+		result := fileResolutionFailureResult(h, unix.SYS_OPENAT2, FileArgs{ResolveFlags: unix.RESOLVE_IN_ROOT})
+		if enforce {
+			assert.Equal(t, ActionDeny, result.Action, "rooted lookups must fail closed even for reads")
+		} else {
+			assert.Equal(t, ActionContinue, result.Action)
+		}
 	}
 }

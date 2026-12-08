@@ -194,6 +194,42 @@ func TestProxy_AnthropicPassthrough(t *testing.T) {
 	}
 }
 
+// TestProxy_RequestBodyOverLimitReturns413 pins the #468 cap on the LLM
+// listener: an over-limit request body is refused instead of buffered whole.
+func TestProxy_RequestBodyOverLimitReturns413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("upstream reached with an over-limit request body")
+	}))
+	defer upstream.Close()
+
+	cfg := Config{
+		SessionID: "test-session-over-limit",
+		Proxy: config.ProxyConfig{
+			Mode:      "embedded",
+			Providers: config.ProxyProvidersConfig{Anthropic: upstream.URL},
+		},
+		DLP: config.DefaultDLPConfig(),
+	}
+	p, err := New(cfg, t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("failed to create proxy: %v", err)
+	}
+	defer p.Stop(context.Background())
+
+	body := bytes.Repeat([]byte("a"), maxBufferedBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/messages", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "sk-ant-test-key")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	w := httptest.NewRecorder()
+
+	p.ServeHTTP(w, req)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
 // TestProxy_DLPRedaction tests that DLP correctly redacts PII from requests.
 func TestProxy_DLPRedaction(t *testing.T) {
 	var receivedBody []byte

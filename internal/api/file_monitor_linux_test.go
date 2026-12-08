@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/agentsh/agentsh/internal/approvals"
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/events"
 	"github.com/agentsh/agentsh/internal/metrics"
@@ -23,7 +25,7 @@ func boolPtr(v bool) *bool { return &v }
 
 func TestCreateFileHandler_Disabled(t *testing.T) {
 	cfg := config.SandboxSeccompFileMonitorConfig{Enabled: boolPtr(false)}
-	h := createFileHandler(cfg, nil, nil, false)
+	h := createFileHandler(cfg, nil, nil, false, nil)
 	assert.Nil(t, h)
 }
 
@@ -32,7 +34,7 @@ func TestCreateFileHandler_Enabled(t *testing.T) {
 		Enabled:            boolPtr(true),
 		EnforceWithoutFUSE: boolPtr(true),
 	}
-	h := createFileHandler(cfg, nil, nil, false)
+	h := createFileHandler(cfg, nil, nil, false, nil)
 	assert.NotNil(t, h)
 }
 
@@ -41,7 +43,7 @@ func TestCreateFileHandler_NilPolicy(t *testing.T) {
 		Enabled:            boolPtr(true),
 		EnforceWithoutFUSE: boolPtr(true),
 	}
-	h := createFileHandler(cfg, nil, nil, false)
+	h := createFileHandler(cfg, nil, nil, false, nil)
 	require.NotNil(t, h)
 
 	// With nil policy, Handle should return ActionContinue
@@ -76,7 +78,7 @@ func TestCreateFileHandler_EnforceWithoutFUSE(t *testing.T) {
 			Enabled:            boolPtr(true),
 			EnforceWithoutFUSE: boolPtr(false), // audit-only
 		}
-		h := createFileHandler(cfg, engine, nil, false)
+		h := createFileHandler(cfg, engine, nil, false, nil)
 		require.NotNil(t, h)
 
 		result, _ := h.Handle(unixmon.FileRequest{
@@ -93,7 +95,7 @@ func TestCreateFileHandler_EnforceWithoutFUSE(t *testing.T) {
 			Enabled:            boolPtr(true),
 			EnforceWithoutFUSE: boolPtr(true), // enforcing
 		}
-		h := createFileHandler(cfg, engine, nil, false)
+		h := createFileHandler(cfg, engine, nil, false, nil)
 		require.NotNil(t, h)
 
 		result, _ := h.Handle(unixmon.FileRequest{
@@ -104,6 +106,52 @@ func TestCreateFileHandler_EnforceWithoutFUSE(t *testing.T) {
 		assert.Equal(t, unixmon.ActionDeny, result.Action,
 			"enforce mode should deny when policy denies")
 	})
+}
+
+func TestCreateFileHandler_DestinationApprovalPreservesOperands(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source")
+	destination := filepath.Join(filepath.Dir(source), "destination")
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "dual-path",
+		FileRules: []policy.FileRule{
+			{Name: "source-rule", Paths: []string{source}, Decision: "allow"},
+			{Name: "destination-rule", Paths: []string{destination}, Decision: "approve", Message: "confirm destination"},
+		},
+	}, true, true)
+	require.NoError(t, err)
+	mgr := approvals.New("api", time.Minute, nil)
+	handler := createFileHandler(config.SandboxSeccompFileMonitorConfig{
+		Enabled:            boolPtr(true),
+		EnforceWithoutFUSE: boolPtr(true),
+		OpenatEmulation:    boolPtr(false),
+	}, engine, nil, false, mgr)
+	require.NotNil(t, handler)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan unixmon.FileResult, 1)
+	go func() {
+		res, _ := handler.HandleContext(ctx, unixmon.FileRequest{
+			SessionID: "session", Path: source, Path2: destination, Operation: "rename",
+		})
+		result <- res
+	}()
+	require.Eventually(t, func() bool { return len(mgr.ListPending()) == 1 }, time.Second, time.Millisecond)
+	pending := mgr.ListPending()[0]
+	assert.Equal(t, source, pending.Target)
+	assert.Equal(t, destination, pending.Fields["path2"])
+	assert.Equal(t, destination, pending.Fields["approval_path"])
+	assert.Equal(t, "destination-rule", pending.Rule)
+	assert.Equal(t, "confirm destination", pending.Message)
+	assert.Equal(t, "rename", pending.Fields["operation"])
+	assert.Equal(t, "seccomp", pending.Fields["source"])
+	require.True(t, mgr.Resolve(pending.ID, true, "confirmed both operands"))
+	select {
+	case res := <-result:
+		assert.Equal(t, unixmon.ActionContinue, res.Action)
+	case <-time.After(time.Second):
+		t.Fatal("file operation did not resume")
+	}
 }
 
 func TestFilePolicyEngineWrapper_CheckFile(t *testing.T) {

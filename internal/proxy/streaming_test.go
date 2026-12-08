@@ -101,6 +101,42 @@ func TestStreamingResponseWriter(t *testing.T) {
 	}
 }
 
+// countingResponseWriter counts bytes that reach the client without buffering them.
+type countingResponseWriter struct{ n int }
+
+func (c *countingResponseWriter) Header() http.Header { return http.Header{} }
+
+func (c *countingResponseWriter) WriteHeader(int) {}
+
+func (c *countingResponseWriter) Write(p []byte) (int, error) {
+	c.n += len(p)
+	return len(p), nil
+}
+
+// TestStreamingResponseWriterCapsBufferedBody pins the #468 cap: SSE output
+// still reaches the client in full while the log buffer stops at the cap.
+func TestStreamingResponseWriterCapsBufferedBody(t *testing.T) {
+	cw := &countingResponseWriter{}
+	sw := newStreamingResponseWriter(cw)
+
+	chunk := bytes.Repeat([]byte("x"), 1<<20)
+	written := 0
+	for written <= maxBufferedBodyBytes {
+		n, err := sw.Write(chunk)
+		if err != nil {
+			t.Fatalf("Write error: %v", err)
+		}
+		written += n
+	}
+
+	if got := len(sw.Data()); got != maxBufferedBodyBytes {
+		t.Fatalf("buffered %d bytes, want %d", got, maxBufferedBodyBytes)
+	}
+	if cw.n != written {
+		t.Fatalf("client received %d bytes, want %d", cw.n, written)
+	}
+}
+
 func TestSSEProxyTransport_SSEResponse(t *testing.T) {
 	// Create an SSE server
 	sseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +167,8 @@ func TestSSEProxyTransport_SSEResponse(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackResp = resp
 			callbackBody = body
 		},
@@ -186,7 +223,8 @@ func TestSSEProxyTransport_NonSSEResponse(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackCalled = true
 		},
 	)
@@ -255,6 +293,7 @@ func TestSSEProxyTransport_StreamingBehavior(t *testing.T) {
 		transport := newSSEProxyTransport(
 			http.DefaultTransport,
 			pipeWriter,
+			DialectAnthropic,
 			nil,
 		)
 
@@ -326,7 +365,8 @@ func TestSSEProxyTransport_LargeStream(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackBody = body
 		},
 	)
@@ -397,7 +437,8 @@ func TestSSEProxyTransport_WithInterceptor(t *testing.T) {
 	transport := newSSEProxyTransport(
 		http.DefaultTransport,
 		rec,
-		func(resp *http.Response, body []byte) {
+		DialectAnthropic,
+		func(resp *http.Response, body []byte, usage Usage) {
 			callbackBody = body
 		},
 	)
