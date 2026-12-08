@@ -96,7 +96,8 @@ func shouldFallbackToContinue(nr int32, flags uint32, resolveFlags uint64) bool 
 	if nr == unix.SYS_OPENAT2 {
 		return true
 	}
-	if flags&unix.O_TMPFILE == unix.O_TMPFILE {
+	// Let the kernel enforce O_NOFOLLOW on the original leaf, not a resolved target.
+	if flags&unix.O_NOFOLLOW != 0 || flags&unix.O_TMPFILE == unix.O_TMPFILE {
 		return true
 	}
 	// If the child passed flags the supervisor can't replicate, fall back

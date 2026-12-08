@@ -7,14 +7,47 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/agentsh/agentsh/pkg/types"
+	seccomp "github.com/seccomp/libseccomp-golang"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestHandleFileNotificationEmulated_NoFollowDoesNotTruncateTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	contents := []byte("must not be truncated")
+	require.NoError(t, os.WriteFile(target, contents, 0o600))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+
+	req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+	req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT)
+	req.Data.Args = make([]uint64, 6)
+	req.Data.Args[0] = fdcwdUint64()
+	req.Data.Args[1] = uint64(uintptr(unsafe.Pointer(path)))
+	req.Data.Args[2] = unix.O_WRONLY | unix.O_TRUNC | unix.O_NOFOLLOW
+	h := NewFileHandler(&mockFilePolicy{}, nil, nil, true)
+	// A non-seccomp fd rejects responses but still exposes supervisor open side effects.
+	handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+	runtime.KeepAlive(path)
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, contents, got)
+	assert.True(t, shouldFallbackToContinue(unix.SYS_OPENAT, uint32(req.Data.Args[2]), 0),
+		"the kernel must enforce O_NOFOLLOW on the original pathname")
+}
 
 func TestServeNotify_RoutesExecve(t *testing.T) {
 	// Verify the routing logic is correct
