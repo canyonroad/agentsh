@@ -80,6 +80,12 @@ type FILTER_MESSAGE_HEADER struct {
 	MessageId   uint64
 }
 
+// FILTER_REPLY_HEADER prefixes every FilterReplyMessage payload.
+type FILTER_REPLY_HEADER struct {
+	Status    int32
+	MessageId uint64
+}
+
 func prepareReceivedMessage(messageBuffer []byte, bytesReturned *uint32) {
 	if bytesReturned != nil {
 		*bytesReturned = 0
@@ -107,8 +113,8 @@ func filterGetMessage(
 	messageBuffer []byte,
 	messageBufferSize uint32,
 	bytesReturned *uint32,
-) error {
-	// FltLib expects a FILTER_MESSAGE_HEADER at the start
+) (uint64, error) {
+	// FltLib expects a FILTER_MESSAGE_HEADER at the start.
 	r1, _, e1 := syscall.SyscallN(
 		procFilterGetMessage.Addr(),
 		uintptr(port),
@@ -117,10 +123,13 @@ func filterGetMessage(
 		0, // Overlapped (NULL for synchronous)
 	)
 	if r1 != 0 {
-		return e1
+		return 0, e1
 	}
+	// Read the transport ID before prepareReceivedMessage moves the payload
+	// over the header.
+	messageID := filterMessageID(messageBuffer)
 	prepareReceivedMessage(messageBuffer, bytesReturned)
-	return nil
+	return messageID, nil
 }
 
 // filterReplyMessage sends a reply to the mini-filter driver

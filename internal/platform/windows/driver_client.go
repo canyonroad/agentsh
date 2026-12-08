@@ -300,7 +300,7 @@ func (c *DriverClient) messageLoop() {
 
 		// Get message from driver with timeout
 		var bytesReturned uint32
-		err := filterGetMessage(c.port, msgBuf, uint32(len(msgBuf)), &bytesReturned)
+		messageID, err := filterGetMessage(c.port, msgBuf, uint32(len(msgBuf)), &bytesReturned)
 		if err != nil {
 			// Timeout or error, check if we should stop
 			select {
@@ -314,10 +314,13 @@ func (c *DriverClient) messageLoop() {
 			continue
 		}
 
-		// Handle message
-		replyLen := c.handleMessage(msgBuf[:bytesReturned], replyBuf)
+		// Handle message. Replies need a FILTER_REPLY_HEADER before the
+		// application payload; leave room for it in the reply buffer.
+		replyLen := c.handleMessage(msgBuf[:bytesReturned], replyBuf[filterReplyHeaderSize:])
 		if replyLen > 0 {
-			_ = filterReplyMessage(c.port, replyBuf[:replyLen])
+			if reply := frameFilterReply(replyBuf, replyLen, messageID); reply != nil {
+				_ = filterReplyMessage(c.port, reply)
+			}
 		}
 	}
 }
