@@ -663,6 +663,7 @@ func installFileMonitorRules(adder fileMonitorRuleAdder, action seccomp.ScmpActi
 		seccomp.ScmpSyscall(unix.SYS_SYMLINKAT),
 		seccomp.ScmpSyscall(unix.SYS_FCHMOD),
 		seccomp.ScmpSyscall(unix.SYS_FCHMODAT),
+		seccomp.ScmpSyscall(unix.SYS_FCHMODAT2),
 		seccomp.ScmpSyscall(unix.SYS_FCHOWN),
 		seccomp.ScmpSyscall(unix.SYS_FCHOWNAT),
 		seccomp.ScmpSyscall(unix.SYS_MKNODAT),
@@ -670,6 +671,11 @@ func installFileMonitorRules(adder fileMonitorRuleAdder, action seccomp.ScmpActi
 		seccomp.ScmpSyscall(unix.SYS_FTRUNCATE),
 		seccomp.ScmpSyscall(unix.SYS_UTIMENSAT),
 		seccomp.ScmpSyscall(unix.SYS_SETXATTR),
+		seccomp.ScmpSyscall(unix.SYS_LSETXATTR),
+		seccomp.ScmpSyscall(unix.SYS_FSETXATTR),
+		seccomp.ScmpSyscall(unix.SYS_REMOVEXATTR),
+		seccomp.ScmpSyscall(unix.SYS_LREMOVEXATTR),
+		seccomp.ScmpSyscall(unix.SYS_FREMOVEXATTR),
 	} {
 		if err := addRule(sc, "file monitor"); err != nil {
 			return added, err

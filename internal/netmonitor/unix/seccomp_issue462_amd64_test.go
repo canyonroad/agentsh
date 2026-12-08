@@ -22,6 +22,16 @@ func TestMissingMutatingSyscallsAreNotified(t *testing.T) {
 		unix.SYS_FCHOWN,
 		unix.SYS_UTIMENSAT,
 		unix.SYS_SETXATTR,
+		unix.SYS_FCHMODAT2,
+		unix.SYS_LSETXATTR,
+		unix.SYS_FSETXATTR,
+		unix.SYS_REMOVEXATTR,
+		unix.SYS_LREMOVEXATTR,
+		unix.SYS_FREMOVEXATTR,
+		unix.SYS_LCHOWN,
+		unix.SYS_UTIME,
+		unix.SYS_UTIMES,
+		unix.SYS_FUTIMESAT,
 	} {
 		if !isFileSyscall(int32(nr)) {
 			t.Errorf("syscall %d is not routed to the file handler", nr)

@@ -26,8 +26,10 @@ func syscallToOperationLegacy(nr int, flags int) string {
 		return "symlink"
 	case unix.SYS_CHMOD:
 		return "chmod"
-	case unix.SYS_CHOWN:
+	case unix.SYS_CHOWN, unix.SYS_LCHOWN:
 		return "chown"
+	case unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT:
+		return "write"
 	default:
 		return "unknown"
 	}
@@ -50,5 +52,14 @@ func isLegacySymlinkSyscall(nr int) bool {
 }
 
 func isLegacyChmodChownSyscall(nr int) bool {
-	return nr == unix.SYS_CHMOD || nr == unix.SYS_CHOWN
+	return nr == unix.SYS_CHMOD || nr == unix.SYS_CHOWN ||
+		nr == unix.SYS_UTIME || nr == unix.SYS_UTIMES
+}
+
+func isLegacyNoFollowChownSyscall(nr int) bool {
+	return nr == unix.SYS_LCHOWN
+}
+
+func isLegacyFutimesatSyscall(nr int) bool {
+	return nr == unix.SYS_FUTIMESAT
 }

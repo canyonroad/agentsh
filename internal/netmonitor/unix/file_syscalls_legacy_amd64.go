@@ -26,6 +26,10 @@ func legacyFileSyscallList() []int32 {
 		unix.SYS_SYMLINK,
 		unix.SYS_CHMOD,
 		unix.SYS_CHOWN,
+		unix.SYS_LCHOWN,
+		unix.SYS_UTIME,
+		unix.SYS_UTIMES,
+		unix.SYS_FUTIMESAT,
 	}
 }
 
@@ -39,7 +43,8 @@ func isLegacyFileSyscall(nr int32) bool {
 	case unix.SYS_OPEN, unix.SYS_CREAT,
 		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_UNLINK,
 		unix.SYS_RENAME, unix.SYS_LINK, unix.SYS_SYMLINK,
-		unix.SYS_CHMOD, unix.SYS_CHOWN:
+		unix.SYS_CHMOD, unix.SYS_CHOWN, unix.SYS_LCHOWN,
+		unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT:
 		return true
 	default:
 		return false
@@ -134,11 +139,26 @@ func extractLegacyFileArgs(args SyscallArgs) FileArgs {
 			Mode:    uint32(args.Arg1),
 		}
 
-	case unix.SYS_CHOWN:
-		// chown(path, owner, group)
+	case unix.SYS_CHOWN, unix.SYS_LCHOWN:
+		// chown/lchown(path, owner, group)
 		return FileArgs{
 			Dirfd:   int32(unix.AT_FDCWD),
 			PathPtr: args.Arg0,
+		}
+
+	case unix.SYS_UTIME, unix.SYS_UTIMES:
+		return FileArgs{
+			Dirfd:   int32(unix.AT_FDCWD),
+			PathPtr: args.Arg0,
+		}
+
+	case unix.SYS_FUTIMESAT:
+		if args.Arg1 == 0 {
+			return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0)}
+		}
+		return FileArgs{
+			Dirfd:   int32(args.Arg0),
+			PathPtr: args.Arg1,
 		}
 
 	default:
@@ -179,10 +199,25 @@ func legacySyscallToOperation(nr int32, flags uint32) string {
 		return "symlink"
 	case unix.SYS_CHMOD:
 		return "chmod"
-	case unix.SYS_CHOWN:
+	case unix.SYS_CHOWN, unix.SYS_LCHOWN:
 		return "chown"
+	case unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT:
+		return "write"
 	default:
 		return ""
+	}
+}
+
+// legacyFileSyscallFollowsLeaf reports whether a legacy syscall follows the
+// final symlink, and whether the syscall is one of the legacy variants.
+func legacyFileSyscallFollowsLeaf(nr int32, flags uint32) (bool, bool) {
+	switch nr {
+	case unix.SYS_LCHOWN:
+		return false, true
+	case unix.SYS_UTIME, unix.SYS_UTIMES, unix.SYS_FUTIMESAT:
+		return true, true
+	default:
+		return false, false
 	}
 }
 
@@ -211,6 +246,14 @@ func legacyFileSyscallName(nr int32) string {
 		return "chmod"
 	case unix.SYS_CHOWN:
 		return "chown"
+	case unix.SYS_LCHOWN:
+		return "lchown"
+	case unix.SYS_UTIME:
+		return "utime"
+	case unix.SYS_UTIMES:
+		return "utimes"
+	case unix.SYS_FUTIMESAT:
+		return "futimesat"
 	default:
 		return ""
 	}

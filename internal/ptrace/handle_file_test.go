@@ -5,6 +5,7 @@ package ptrace
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -174,5 +175,57 @@ func TestFilePathArgIndexTruncateMknodat(t *testing.T) {
 	}
 	if got := filePathArgIndex(unix.SYS_MKNODAT); got != 1 {
 		t.Fatalf("mknodat path arg index = %d, want 1", got)
+	}
+}
+
+func TestResolvePath_SymlinkThenDotDotUsesKernelOrder(t *testing.T) {
+	dir := t.TempDir()
+	allowed := filepath.Join(dir, "allowed")
+	denied := filepath.Join(dir, "denied")
+	if err := os.MkdirAll(filepath.Join(denied, "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(allowed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(denied, "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		target string
+	}{
+		{name: "absolute symlink target", target: filepath.Join(denied, "subdir")},
+		{name: "relative symlink target", target: filepath.Join("..", "denied", "subdir")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			link := filepath.Join(allowed, "jump")
+			_ = os.Remove(link)
+			if err := os.Symlink(tt.target, link); err != nil {
+				t.Fatal(err)
+			}
+			// Do not filepath.Join/Clean the final path: the whole point is that
+			// the kernel resolves "jump" before applying the following "..".
+			raw := strings.Join([]string{allowed, "jump", "..", "victim"}, string(filepath.Separator))
+			for _, resolve := range []struct {
+				name string
+				fn   func(int, int, string) (string, error)
+			}{
+				{name: "follow leaf", fn: resolvePath},
+				{name: "no-follow leaf", fn: resolvePathNoFollow},
+			} {
+				t.Run(resolve.name, func(t *testing.T) {
+					got, err := resolve.fn(os.Getpid(), unix.AT_FDCWD, raw)
+					if err != nil {
+						t.Fatalf("resolve: %v", err)
+					}
+					if got != victim {
+						t.Fatalf("resolved path = %q, want %q", got, victim)
+					}
+				})
+			}
+		})
 	}
 }
