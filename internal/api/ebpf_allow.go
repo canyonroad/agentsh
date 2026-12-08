@@ -168,16 +168,16 @@ func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.Allow
 			if err != nil || ipnet == nil {
 				continue
 			}
-			ones, _ := ipnet.Mask.Size()
+			ones := ebpf.CIDRPrefixLen(ipnet)
 			for _, port := range ports {
 				var c ebpf.AllowCIDR
 				if ipnet.IP.To4() != nil {
 					c.Family = 2
-					c.PrefixLen = uint32(ones)
+					c.PrefixLen = ones
 					copy(c.Addr[:4], ipnet.IP.To4())
 				} else {
 					c.Family = 10
-					c.PrefixLen = uint32(ones)
+					c.PrefixLen = ones
 					copy(c.Addr[:], ipnet.IP.To16())
 				}
 				c.Dport = uint16(port)

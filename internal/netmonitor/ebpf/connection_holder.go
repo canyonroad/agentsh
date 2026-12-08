@@ -524,10 +524,9 @@ func (m *PNACLMonitor) convertPolicyToMapEntries() (allow []AllowKey, allowCIDRs
 			if target.CIDR != "" {
 				_, ipnet, err := net.ParseCIDR(target.CIDR)
 				if err == nil {
-					ones, _ := ipnet.Mask.Size()
 					cidr := AllowCIDR{
 						Protocol:  protocol,
-						PrefixLen: uint32(ones),
+						PrefixLen: CIDRPrefixLen(ipnet),
 						Dport:     port,
 					}
 					if ipnet.IP.To4() != nil {

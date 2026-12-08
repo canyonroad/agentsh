@@ -115,3 +115,31 @@ func TestBuildAllowedEndpoints_PreservesCIDRPorts(t *testing.T) {
 		t.Fatalf("CIDR ports = %v, want 80 and 443", ports)
 	}
 }
+
+func TestBuildAllowedEndpoints_IPv4MappedCIDR(t *testing.T) {
+	pol := &policy.Policy{
+		NetworkRules: []policy.NetworkRule{
+			{
+				Name:     "allow-mapped",
+				CIDRs:    []string{"::ffff:10.1.2.0/120"},
+				Ports:    []int{443},
+				Decision: "allow",
+			},
+		},
+	}
+	engine, err := policy.NewEngine(pol, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, cidrs, _, _, _, _, _ := buildAllowedEndpoints(engine, 60*time.Second)
+	if len(cidrs) != 1 {
+		t.Fatalf("CIDR entries = %d, want 1", len(cidrs))
+	}
+	got := cidrs[0]
+	// ::ffff:10.1.2.0/120 is 10.1.2.0/24 as IPv4; a prefix above 32 would
+	// exceed the IPv4 LPM key width and the kernel rejects the entry.
+	if got.Family != 2 || got.PrefixLen != 24 || got.Dport != 443 || got.Addr != [16]byte{10, 1, 2, 0} {
+		t.Fatalf("CIDR = %+v, want family 2 10.1.2.0/24:443", got)
+	}
+}
