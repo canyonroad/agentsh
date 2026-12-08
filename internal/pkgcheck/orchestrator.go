@@ -2,6 +2,7 @@ package pkgcheck
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -109,11 +110,34 @@ func (o *Orchestrator) CheckAll(ctx context.Context, req CheckRequest) ([]Findin
 				})
 				return
 			}
+			// A provider may report dropped packages with a nil error
+			// (Metadata.Partial); treat that as a provider failure so the
+			// configured on_failure policy decides instead of a silent allow.
+			if perr := partialResultsError(resp); perr != nil {
+				errs = append(errs, ProviderError{
+					Provider:  name,
+					Err:       perr,
+					OnFailure: entry.OnFailure,
+				})
+			}
 		}(name, entry)
 	}
 
 	wg.Wait()
 	return findings, errs
+}
+
+// partialResultsError reports a response that marks itself partial, i.e. the
+// provider failed to check some of the requested packages but returned a nil
+// error.
+func partialResultsError(resp *CheckResponse) error {
+	if resp == nil || !resp.Metadata.Partial {
+		return nil
+	}
+	if resp.Metadata.Error != "" {
+		return fmt.Errorf("partial results: %s", resp.Metadata.Error)
+	}
+	return errors.New("partial results: some packages were not checked")
 }
 
 // isLocalProvider reports whether a CheckProvider implements the optional
@@ -217,6 +241,13 @@ func (o *Orchestrator) CheckAllWithPrivacy(ctx context.Context, req CheckRequest
 					OnFailure: entry.OnFailure,
 				})
 				return
+			}
+			if perr := partialResultsError(resp); perr != nil {
+				errs = append(errs, ProviderError{
+					Provider:  name,
+					Err:       perr,
+					OnFailure: entry.OnFailure,
+				})
 			}
 		}(name, entry)
 	}

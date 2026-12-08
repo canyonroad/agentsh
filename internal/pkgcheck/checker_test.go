@@ -169,6 +169,47 @@ func TestCheckerProviderFailureDeny(t *testing.T) {
 	assert.Contains(t, verdict.Summary, "on_failure=deny")
 }
 
+// TestCheckerPartialProviderResultsDeny covers #466: a provider that drops
+// packages and reports Metadata.Partial with a nil error must not be treated as
+// a pass when on_failure is "deny".
+func TestCheckerPartialProviderResultsDeny(t *testing.T) {
+	resolver := &mockResolver{
+		name:       "npm-resolver",
+		canResolve: true,
+		plan: &InstallPlan{
+			Tool:      "npm",
+			Ecosystem: EcosystemNPM,
+			Direct: []PackageRef{
+				{Name: "lodash", Version: "4.17.21", Direct: true},
+			},
+		},
+	}
+	provider := &mockProvider{
+		name:    "depsdev",
+		partial: true, // fetch failed for the package; nil error
+	}
+	rules := []policy.PackageRule{
+		{Match: policy.PackageMatch{}, Action: "allow"},
+	}
+
+	checker := newTestChecker(
+		[]Resolver{resolver},
+		map[string]ProviderEntry{
+			"depsdev": {Provider: provider, Timeout: 5 * time.Second, OnFailure: "deny"},
+		},
+		rules,
+	)
+
+	verdict, err := checker.Check(context.Background(), "npm", []string{"install", "lodash"}, t.TempDir())
+	require.NoError(t, err)
+	require.NotNil(t, verdict)
+	assert.Equal(t, VerdictBlock, verdict.Action)
+	assert.Contains(t, verdict.Summary, "on_failure=deny")
+
+	// A blocked verdict must not populate the allowlist.
+	assert.False(t, checker.cfg.Allowlist.IsAllowed("", "lodash", "4.17.21"))
+}
+
 func TestCheckerProviderFailureWarn(t *testing.T) {
 	// Provider errors with on_failure="warn" -> finding is added but overall allow.
 	resolver := &mockResolver{

@@ -181,6 +181,29 @@ func TestOrchestratorTimeout(t *testing.T) {
 	assert.ErrorIs(t, errs[0].Err, context.DeadlineExceeded)
 }
 
+// TestOrchestratorPartialResponseIsProviderError covers #466: providers signal
+// per-package failures with Metadata.Partial=true and a nil error (deps.dev, OSV).
+// The orchestrator must surface that as a ProviderError so on_failure applies.
+func TestOrchestratorPartialResponseIsProviderError(t *testing.T) {
+	partial := &mockProvider{name: "depsdev", partial: true}
+
+	orch := NewOrchestrator(OrchestratorConfig{
+		Providers: map[string]ProviderEntry{
+			"depsdev": {Provider: partial, Timeout: 5 * time.Second, OnFailure: "deny"},
+		},
+	})
+
+	_, errs := orch.CheckAll(context.Background(), CheckRequest{
+		Ecosystem: EcosystemNPM,
+		Packages:  []PackageRef{{Name: "lodash", Version: "4.17.20"}},
+	})
+
+	require.Len(t, errs, 1)
+	assert.Equal(t, "depsdev", errs[0].Provider)
+	assert.Equal(t, "deny", errs[0].OnFailure)
+	assert.Contains(t, errs[0].Error(), "partial")
+}
+
 func TestOrchestratorEmpty(t *testing.T) {
 	orch := NewOrchestrator(OrchestratorConfig{
 		Providers: map[string]ProviderEntry{},
