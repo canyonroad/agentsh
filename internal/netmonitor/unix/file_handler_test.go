@@ -722,7 +722,7 @@ func TestFileResolutionFailureResult(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := NewFileHandler(nil, nil, nil, tt.enforce)
-			got := fileResolutionFailureResult(h, tt.syscall, tt.flags)
+			got := fileResolutionFailureResult(h, tt.syscall, FileArgs{Flags: tt.flags})
 			assert.Equal(t, tt.want, got.Action)
 			if tt.want == ActionDeny {
 				assert.Equal(t, int32(unix.EACCES), got.Errno)
@@ -750,5 +750,17 @@ func TestHandle_SymlinkSnapshot(t *testing.T) {
 	}
 	if ev == nil {
 		t.Fatal("audit-only mode returned no event")
+	}
+}
+
+func TestFileResolutionFailureResult_Openat2ResolveFlags(t *testing.T) {
+	for _, enforce := range []bool{false, true} {
+		h := NewFileHandler(nil, nil, nil, enforce)
+		result := fileResolutionFailureResult(h, unix.SYS_OPENAT2, FileArgs{ResolveFlags: unix.RESOLVE_IN_ROOT})
+		if enforce {
+			assert.Equal(t, ActionDeny, result.Action, "rooted lookups must fail closed even for reads")
+		} else {
+			assert.Equal(t, ActionContinue, result.Action)
+		}
 	}
 }

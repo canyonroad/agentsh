@@ -672,7 +672,6 @@ func TestResolveFileSymlinks_SyscallLeafSemantics(t *testing.T) {
 		{"openat nofollow", unix.SYS_OPENAT, unix.O_NOFOLLOW, 0, false, false},
 		{"openat exclusive create", unix.SYS_OPENAT, unix.O_CREAT | unix.O_EXCL, 0, false, false},
 		{"openat2", unix.SYS_OPENAT2, 0, 0, true, false},
-		{"openat2 no symlinks", unix.SYS_OPENAT2, 0, unix.RESOLVE_NO_SYMLINKS, false, false},
 		{"openat2 nofollow", unix.SYS_OPENAT2, unix.O_NOFOLLOW, 0, false, false},
 		{"unlinkat", unix.SYS_UNLINKAT, 0, 0, false, false},
 		{"unlinkat removedir", unix.SYS_UNLINKAT, unix.AT_REMOVEDIR, 0, false, false},
@@ -862,4 +861,99 @@ func TestResolveTraceeSymlink_DotDotRequiresDirectory(t *testing.T) {
 		_, err := resolveTraceeSymlink(os.Getpid(), path, false)
 		assert.Error(t, err, "the component preceding .. must exist and be a directory")
 	}
+}
+
+func TestResolveFileSymlinks_Openat2RootedPolicySubject(t *testing.T) {
+	sandbox := t.TempDir()
+	allowed := filepath.Join(string(filepath.Separator), "allowed", "file")
+	subject := filepath.Join(sandbox, allowed)
+	require.NoError(t, os.MkdirAll(filepath.Dir(subject), 0o700))
+	require.NoError(t, os.WriteFile(subject, []byte("keep"), 0o600))
+	require.NoError(t, os.Symlink(allowed, filepath.Join(sandbox, "absolute")))
+	require.NoError(t, os.Symlink(filepath.Join("allowed", "file"), filepath.Join(sandbox, "relative")))
+	dir, err := os.Open(sandbox)
+	require.NoError(t, err)
+	defer dir.Close()
+	probe, err := unix.Openat2(int(dir.Fd()), ".", &unix.OpenHow{Flags: unix.O_PATH})
+	if err == unix.ENOSYS {
+		t.Skip("kernel does not support openat2; flagged lookups fail closed")
+	}
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(probe))
+	handler := NewFileHandler(&mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		allowed: {Decision: "allow", EffectiveDecision: "allow", Rule: "host-allowed"},
+		subject: {Decision: "deny", EffectiveDecision: "deny", Rule: "sandbox-denied"},
+	}}, NewMountRegistry(), nil, true)
+	for _, tt := range []struct {
+		name    string
+		path    string
+		resolve uint64
+	}{
+		{"in root absolute", allowed, unix.RESOLVE_IN_ROOT},
+		{"in root absolute symlink", "absolute", unix.RESOLVE_IN_ROOT},
+		{"in root relative symlink", "relative", unix.RESOLVE_IN_ROOT},
+		{"in root no xdev", allowed, unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_XDEV},
+		{"in root no symlinks", allowed, unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS},
+		{"beneath relative", filepath.Join("allowed", "file"), unix.RESOLVE_BENEATH},
+		{"beneath relative symlink", "relative", unix.RESOLVE_BENEATH},
+		{"no xdev", filepath.Join("allowed", "file"), unix.RESOLVE_NO_XDEV},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			args := FileArgs{Dirfd: int32(dir.Fd()), PathPtr: pathToPtr(t, tt.path), Flags: unix.O_TRUNC, ResolveFlags: tt.resolve}
+			path, err := resolveFileArgsPath(os.Getpid(), args)
+			require.NoError(t, err)
+			path, _, _, err = resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT2, args, path, "")
+			require.NoError(t, err)
+			assert.Equal(t, subject, path)
+			result, _ := handler.Handle(FileRequest{PID: os.Getpid(), Syscall: unix.SYS_OPENAT2,
+				Path: path, Flags: args.Flags, Operation: syscallToOperation(unix.SYS_OPENAT2, args.Flags)})
+			assert.Equal(t, ActionDeny, result.Action)
+			contents, err := os.ReadFile(subject)
+			require.NoError(t, err)
+			assert.Equal(t, "keep", string(contents), "policy lookup must not truncate")
+		})
+	}
+}
+
+func TestResolveFileSymlinks_Openat2FailsClosed(t *testing.T) {
+	sandbox := t.TempDir()
+	require.NoError(t, os.Symlink(filepath.Join(string(filepath.Separator), "outside"), filepath.Join(sandbox, "absolute")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(sandbox, "dangling")))
+	dir, err := os.Open(sandbox)
+	require.NoError(t, err)
+	defer dir.Close()
+	for _, tt := range []struct {
+		name    string
+		path    string
+		resolve uint64
+	}{
+		{"beneath absolute path", sandbox, unix.RESOLVE_BENEATH},
+		{"beneath absolute symlink", "absolute", unix.RESOLVE_BENEATH},
+		{"beneath escape", filepath.Join("..", "outside"), unix.RESOLVE_BENEATH},
+		{"conflicting roots", ".", unix.RESOLVE_IN_ROOT | unix.RESOLVE_BENEATH},
+		{"unknown flag", ".", 1 << 63},
+		{"dangling leaf", "dangling", unix.RESOLVE_IN_ROOT},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			args := FileArgs{Dirfd: int32(dir.Fd()), PathPtr: pathToPtr(t, tt.path), Flags: unix.O_CREAT | unix.O_WRONLY, ResolveFlags: tt.resolve}
+			_, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT2, args, "", "")
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestResolveFileSymlinks_Openat2MissingCreateLeaf(t *testing.T) {
+	sandbox := t.TempDir()
+	dir, err := os.Open(sandbox)
+	require.NoError(t, err)
+	defer dir.Close()
+	args := FileArgs{Dirfd: int32(dir.Fd()), PathPtr: pathToPtr(t, "new"), Flags: unix.O_CREAT | unix.O_WRONLY, ResolveFlags: unix.RESOLVE_IN_ROOT}
+	path, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT2, args, "", "")
+	if err == unix.ENOSYS {
+		t.Skip("kernel does not support openat2; flagged lookups fail closed")
+	}
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(sandbox, "new"), path)
+	_, err = os.Lstat(path)
+	assert.True(t, os.IsNotExist(err), "policy lookup must not create a file")
 }

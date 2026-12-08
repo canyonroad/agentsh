@@ -50,7 +50,7 @@ func TestHandleFileNotificationEmulated_NoFollowDoesNotTruncateTarget(t *testing
 		"the kernel must enforce O_NOFOLLOW on the original pathname")
 }
 
-func TestHandleFileNotification_Openat2NoSymlinksChecksLeaf(t *testing.T) {
+func TestHandleFileNotification_Openat2NoSymlinksNoFollowChecksLeaf(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	require.NoError(t, os.WriteFile(target, nil, 0o600))
@@ -58,7 +58,7 @@ func TestHandleFileNotification_Openat2NoSymlinksChecksLeaf(t *testing.T) {
 	require.NoError(t, os.Symlink(target, link))
 	path, err := unix.BytePtrFromString(link)
 	require.NoError(t, err)
-	how := unix.OpenHow{Flags: unix.O_WRONLY, Resolve: unix.RESOLVE_NO_SYMLINKS}
+	how := unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW, Resolve: unix.RESOLVE_NO_SYMLINKS}
 
 	for _, emulated := range []bool{false, true} {
 		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
@@ -307,4 +307,48 @@ func TestServeNotify_DoesNotHangOnCancelledContext(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("ServeNotify did not exit with cancelled context")
 	}
+}
+
+func TestHandleFileNotification_Openat2InRootUsesDirfdPolicy(t *testing.T) {
+	sandbox := t.TempDir()
+	allowed := filepath.Join(string(filepath.Separator), "allowed", "file")
+	subject := filepath.Join(sandbox, allowed)
+	require.NoError(t, os.MkdirAll(filepath.Dir(subject), 0o700))
+	require.NoError(t, os.WriteFile(subject, []byte("keep"), 0o600))
+	dir, err := os.Open(sandbox)
+	require.NoError(t, err)
+	defer dir.Close()
+	probe, err := unix.Openat2(int(dir.Fd()), ".", &unix.OpenHow{Flags: unix.O_PATH})
+	if err == unix.ENOSYS {
+		t.Skip("kernel does not support openat2; flagged lookups fail closed")
+	}
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(probe))
+	ptr := pathToPtr(t, allowed)
+	how := unix.OpenHow{Flags: unix.O_TRUNC, Resolve: unix.RESOLVE_IN_ROOT}
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+				allowed: {Decision: "allow", EffectiveDecision: "allow", Rule: "host-allowed"},
+				subject: {Decision: "deny", EffectiveDecision: "deny", Rule: "sandbox-denied"},
+			}}
+			h := NewFileHandler(policy, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT2)
+			req.Data.Args = []uint64{uint64(dir.Fd()), ptr, uint64(uintptr(unsafe.Pointer(&how))), uint64(unsafe.Sizeof(how)), 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1)
+			assert.Equal(t, subject, emitter.events[0].Path)
+			assert.Equal(t, "blocked", emitter.events[0].EffectiveAction)
+		})
+	}
+	runtime.KeepAlive(&how)
+	contents, err := os.ReadFile(subject)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(contents))
 }

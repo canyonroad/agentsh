@@ -65,8 +65,8 @@ type FileResult struct {
 	Errno  int32
 }
 
-func fileResolutionFailureResult(h *FileHandler, syscall int32, flags uint32) FileResult {
-	if h.enforce && !isReadOnlyFileOp(syscall, flags) {
+func fileResolutionFailureResult(h *FileHandler, syscall int32, fileArgs FileArgs) FileResult {
+	if h.enforce && (!isReadOnlyFileOp(syscall, fileArgs.Flags) || fileArgs.ResolveFlags != 0) {
 		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}
 	}
 	return FileResult{Action: ActionContinue}

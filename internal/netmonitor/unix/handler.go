@@ -494,8 +494,12 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 	if args.Nr == unix.SYS_OPENAT2 && fileArgs.HowPtr != 0 {
 		howFlags, howMode, howResolve, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
 		if err != nil {
-			slog.Debug("file handler: failed to read open_how, allowing", "pid", pid, "error", err)
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("file handler: failed to read open_how", "pid", pid, "error", err)
+			if h.enforce {
+				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+					slog.Error("file handler: deny response failed", "pid", pid, "error", err)
+				}
+			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 				slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
 			}
 			return
@@ -513,7 +517,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 			path, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
 		}
 		if err != nil {
-			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs)
 			if result.Action == ActionDeny {
 				slog.Warn("file handler: path resolution failed for mutating operation, denying", "pid", pid, "error", err, "session_id", sessID)
 				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
@@ -537,7 +541,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 			p2, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
 		}
 		if err != nil {
-			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs)
 			if result.Action == ActionDeny {
 				slog.Warn("file handler: second path resolution failed for mutating operation, denying", "pid", pid, "error", err, "session_id", sessID)
 				if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
@@ -622,7 +626,6 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 	// openat2 is never emulated (shouldFallbackToContinue always returns true
 	// for SYS_OPENAT2), so we don't validate emulation-specific constraints.
 	// Invalid arguments (how_ptr=0, how_size<24) → let kernel handle via CONTINUE.
-	var resolveFlags uint64
 	if args.Nr == unix.SYS_OPENAT2 {
 		if fileArgs.HowPtr == 0 || args.Arg3 < 24 {
 			// Invalid openat2 args — let kernel return the appropriate error.
@@ -633,8 +636,12 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 		}
 		howFlags, howMode, howResolve, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
 		if err != nil {
-			slog.Debug("emulated file handler: failed to read open_how, CONTINUE", "pid", pid, "error", err)
-			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("emulated file handler: failed to read open_how", "pid", pid, "error", err)
+			if h.enforce {
+				if err := NotifRespondDeny(int(fd), req.ID, int32(unix.EACCES)); err != nil {
+					slog.Error("emulated file handler: deny response failed", "pid", pid, "error", err)
+				}
+			} else if err := NotifRespondContinue(int(fd), req.ID); err != nil {
 				slog.Debug("emulated file handler: continue response failed", "pid", pid, "error", err)
 			}
 			return
@@ -646,7 +653,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 
 	// Determine early if this will be a CONTINUE-path syscall (non-open,
 	// fallback, or unsupported flags). Used to decide error handling below.
-	forceContinue := !isOpenSyscall(args.Nr) || shouldFallbackToContinue(args.Nr, fileArgs.Flags, resolveFlags)
+	forceContinue := !isOpenSyscall(args.Nr) || shouldFallbackToContinue(args.Nr, fileArgs.Flags, fileArgs.ResolveFlags)
 
 	// Resolve primary path.
 	// Path resolution uses ProcessVMReadv which may fail under Yama
@@ -670,7 +677,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			path, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd, fileArgs.PathPtr)
 		}
 		if err != nil {
-			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs)
 			if result.Action == ActionDeny {
 				slog.Warn("emulated file handler: path resolution failed for mutating operation, denying",
 					"pid", pid, "error", err, "session_id", sessID)
@@ -697,7 +704,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			p2, err = resolvePathAtWithFallback(pid, fileArgs.Dirfd2, fileArgs.PathPtr2)
 		}
 		if err != nil {
-			result := fileResolutionFailureResult(h, args.Nr, fileArgs.Flags)
+			result := fileResolutionFailureResult(h, args.Nr, fileArgs)
 			slog.Warn("emulated file handler: second path resolution failed for mutating operation, denying",
 				"pid", pid, "error", err, "syscall", args.Nr, "session_id", sessID)
 			if result.Action == ActionDeny {

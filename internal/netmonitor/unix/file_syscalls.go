@@ -523,7 +523,79 @@ func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
 	}
 }
 
+// resolveOpenat2Path uses a side-effect-free kernel lookup so RESOLVE_* policy
+// subjects obey the same dirfd root, mount and symlink constraints as the tracee.
+func resolveOpenat2Path(pid int, fileArgs FileArgs) (string, error) {
+	path, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
+	if err != nil {
+		return "", err
+	}
+	separator := string(filepath.Separator)
+	proc := filepath.Join(separator, "proc", strconv.Itoa(pid))
+	root, err := os.Readlink(filepath.Join(proc, "root"))
+	if err != nil {
+		return "", err
+	}
+	if root != separator && fileArgs.ResolveFlags&(unix.RESOLVE_IN_ROOT|unix.RESOLVE_BENEATH) == 0 {
+		return "", fmt.Errorf("cannot replicate unrooted openat2 lookup in tracee root %q", root)
+	}
+	anchor := filepath.Join(proc, "cwd")
+	if filepath.IsAbs(path) && fileArgs.ResolveFlags&unix.RESOLVE_IN_ROOT == 0 {
+		anchor = filepath.Join(proc, "root")
+	} else if fileArgs.Dirfd != unix.AT_FDCWD {
+		anchor = filepath.Join(proc, "fd", strconv.Itoa(int(fileArgs.Dirfd)))
+	}
+	dirfd, err := unix.Open(anchor, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(dirfd)
+	how := &unix.OpenHow{Flags: uint64(unix.O_PATH | unix.O_CLOEXEC | int(fileArgs.Flags&unix.O_NOFOLLOW)), Resolve: fileArgs.ResolveFlags}
+	resolvedFD, err := unix.Openat2(dirfd, path, how)
+	var leaf string
+	if err == unix.ENOENT {
+		// A missing create leaf is valid, but a dangling symlink must not be
+		// mistaken for a new entry at the link's pathname.
+		how.Flags |= unix.O_NOFOLLOW
+		probe, probeErr := unix.Openat2(dirfd, path, how)
+		if probeErr == nil {
+			unix.Close(probe)
+			return "", fmt.Errorf("openat2 dangling leaf %q", path)
+		}
+		if probeErr != unix.ENOENT {
+			return "", probeErr
+		}
+		var parent string
+		parent, leaf = filepath.Split(path)
+		if leaf == "" {
+			return "", err
+		}
+		if parent == "" {
+			parent = "."
+		}
+		how.Flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC
+		resolvedFD, err = unix.Openat2(dirfd, parent, how)
+	}
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(resolvedFD)
+	resolved, err := os.Readlink(filepath.Join(separator, "proc", "self", "fd", strconv.Itoa(resolvedFD)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+separator) {
+		return "", fmt.Errorf("openat2 subject %q escapes tracee root %q", resolved, root)
+	}
+	return filepath.Join(separator, rel, leaf), nil
+}
+
 func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {
+	if syscall == unix.SYS_OPENAT2 && fileArgs.ResolveFlags != 0 {
+		resolved, err := resolveOpenat2Path(pid, fileArgs)
+		return resolved, "", false, err
+	}
 	resolved, err := resolveTraceeSymlink(pid, path, fileSyscallFollowsLeaf(syscall, fileArgs.Flags, fileArgs.ResolveFlags))
 	if err != nil {
 		return "", "", false, err
