@@ -310,6 +310,9 @@ func (c *DriverClient) messageLoop() {
 				continue
 			}
 		}
+		if bytesReturned == 0 {
+			continue
+		}
 
 		// Handle message
 		replyLen := c.handleMessage(msgBuf[:bytesReturned], replyBuf)
