@@ -740,6 +740,34 @@ func TestResolveFileSymlinks_ProcFDLeafSemantics(t *testing.T) {
 	}
 }
 
+func TestResolveFileSymlinks_DanglingLeafFailsClosed(t *testing.T) {
+	for _, targetKind := range []string{"absolute", "relative", "chain", "loop"} {
+		t.Run(targetKind, func(t *testing.T) {
+			dir := t.TempDir()
+			link := filepath.Join(dir, "link")
+			target := filepath.Join(dir, "missing")
+			switch targetKind {
+			case "relative":
+				target = "missing"
+			case "chain":
+				second := filepath.Join(dir, "second")
+				require.NoError(t, os.Symlink(target, second))
+				target = second
+			case "loop":
+				target = link
+			}
+			require.NoError(t, os.Symlink(target, link))
+			_, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT,
+				FileArgs{Flags: unix.O_WRONLY | unix.O_CREAT}, link, "")
+			assert.Error(t, err, "must not fall back to the link's pathname for a create")
+
+			resolved, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_UNLINKAT, FileArgs{}, link, "")
+			require.NoError(t, err, "entry operations must still be able to remove a dangling link")
+			assert.Equal(t, link, resolved)
+		})
+	}
+}
+
 func TestResolveFileSymlinks_ReportsResolutionFailure(t *testing.T) {
 	_, _, _, err := resolveFileSymlinks(-1, unix.SYS_OPENAT, FileArgs{}, filepath.Join(t.TempDir(), "link"), "")
 	if err == nil {

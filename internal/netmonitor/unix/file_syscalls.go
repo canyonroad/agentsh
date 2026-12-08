@@ -457,7 +457,14 @@ func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error)
 	}
 	resolved, err := filepath.EvalSymlinks(filepath.Join(root, path))
 	if err != nil {
-		// Nonexistent target (create): resolve the parent, keep the basename.
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		// shortcut: deny dangling leaves; resolve intended targets if symlink creates must be supported.
+		if _, statErr := os.Lstat(filepath.Join(root, path)); !os.IsNotExist(statErr) {
+			return "", err
+		}
+		// Nonexistent leaf (create): resolve the parent, keep the basename.
 		dir, base := filepath.Split(path)
 		if dir == "" {
 			return "", err

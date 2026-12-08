@@ -80,6 +80,26 @@ func TestHandleFileNotification_Openat2NoSymlinksChecksLeaf(t *testing.T) {
 	runtime.KeepAlive(&how)
 }
 
+func TestHandleFileNotificationEmulated_DanglingSymlinkCannotCreateTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "denied-target")
+	link := filepath.Join(dir, "allowed-link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+	req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+	req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT)
+	req.Data.Args = []uint64{fdcwdUint64(), uint64(uintptr(unsafe.Pointer(path))), unix.O_WRONLY | unix.O_CREAT, 0o600, 0, 0}
+	policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		target: {Decision: "deny", EffectiveDecision: "deny"},
+	}}
+	handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req,
+		NewFileHandler(policy, nil, nil, true), "test")
+	runtime.KeepAlive(path)
+	_, err = os.Stat(target)
+	assert.True(t, os.IsNotExist(err), "create through a dangling leaf must not bypass target policy")
+}
+
 func TestServeNotify_RoutesExecve(t *testing.T) {
 	// Verify the routing logic is correct
 	assert.True(t, IsExecveSyscall(unix.SYS_EXECVE))
