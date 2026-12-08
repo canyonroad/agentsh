@@ -6,6 +6,8 @@ package fuse
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -379,5 +381,64 @@ func TestCheckPolicy_TwoApprovalsSamePathKeepOwnIDs(t *testing.T) {
 	_, id2 := fs.checkPolicy("/.env", platform.FileOpWrite)
 	if id1 == "" || id2 == "" || id1 == id2 {
 		t.Fatalf("ids = %q, %q; want two distinct ids", id1, id2)
+	}
+}
+
+func TestSymlinkEscapeDeny_RejectsOutsideTarget(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	outside := filepath.Join(parent, "outside")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:        root,
+		SymlinkEscapeDeny: true,
+	}})
+
+	for name, target := range map[string]string{
+		"absolute": filepath.Join(outside, "secret"),
+		"relative": filepath.Join("..", "outside", "secret"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := fs.Symlink(target, "/"+name); got != -fuse.EACCES {
+				t.Fatalf("Symlink(%q) = %d, want EACCES", target, got)
+			}
+		})
+	}
+}
+
+func TestSymlinkEscapeDeny_RejectsOpenAndCreateThroughOutsideLink(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	outside := filepath.Join(parent, "outside")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "secret")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:        root,
+		SymlinkEscapeDeny: true,
+	}})
+
+	if got, _ := fs.Open("/escape", os.O_RDONLY); got != -fuse.EACCES {
+		t.Fatalf("Open through escaping symlink = %d, want EACCES", got)
+	}
+	if got, _ := fs.Create("/escape", os.O_RDWR, 0o600); got != -fuse.EACCES {
+		t.Fatalf("Create through escaping symlink = %d, want EACCES", got)
 	}
 }
