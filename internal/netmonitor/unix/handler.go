@@ -492,7 +492,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 
 	// For openat2, resolve actual flags from the open_how struct in tracee memory.
 	if args.Nr == unix.SYS_OPENAT2 && fileArgs.HowPtr != 0 {
-		howFlags, howMode, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
+		howFlags, howMode, howResolve, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
 		if err != nil {
 			slog.Debug("file handler: failed to read open_how, allowing", "pid", pid, "error", err)
 			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
@@ -502,6 +502,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		}
 		fileArgs.Flags = uint32(howFlags)
 		fileArgs.Mode = uint32(howMode)
+		fileArgs.ResolveFlags = howResolve
 	}
 
 	// Resolve primary path. For mutating operations, retry with /proc/<pid>/mem
@@ -550,21 +551,9 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		path2 = p2
 	}
 
-	// Resolve descriptor aliases before symlinks so /proc/self refers to the
-	// tracee rather than the supervisor performing EvalSymlinks.
-	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
-		path = resolved
-	}
-	if path2 != "" {
-		if resolved, wasProcFD := resolveProcFD(pid, path2); wasProcFD {
-			path2 = resolved
-		}
-	}
-
-	// Judge the resolved targets for every file syscall. truncate remains a
-	// pre-CONTINUE snapshot and is denied while enforcing to avoid a symlink
-	// retarget race.
-	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, path, path2)
+	// Resolve the paths according to each syscall's leaf semantics. truncate is
+	// still a pre-CONTINUE snapshot, denied while enforcing to avoid retarget races.
+	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, fileArgs, path, path2)
 	if err != nil {
 		slog.Warn("file handler: symlink resolution failed", "pid", pid, "error", err, "session_id", sessID)
 		if h.enforce {
@@ -642,7 +631,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 			}
 			return
 		}
-		howFlags, howMode, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
+		howFlags, howMode, howResolve, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
 		if err != nil {
 			slog.Debug("emulated file handler: failed to read open_how, CONTINUE", "pid", pid, "error", err)
 			if err := NotifRespondContinue(int(fd), req.ID); err != nil {
@@ -652,6 +641,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 		}
 		fileArgs.Flags = uint32(howFlags)
 		fileArgs.Mode = uint32(howMode)
+		fileArgs.ResolveFlags = howResolve
 	}
 
 	// Determine early if this will be a CONTINUE-path syscall (non-open,
@@ -722,18 +712,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 		path2 = p2
 	}
 
-	// Resolve descriptor aliases before symlinks so /proc/self refers to the
-	// tracee rather than the supervisor performing EvalSymlinks.
-	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
-		path = resolved
-	}
-	if path2 != "" {
-		if resolved, wasProcFD := resolveProcFD(pid, path2); wasProcFD {
-			path2 = resolved
-		}
-	}
-
-	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, path, path2)
+	path, path2, symlinkSnapshot, err := resolveFileSymlinks(pid, args.Nr, fileArgs, path, path2)
 	if err != nil {
 		slog.Warn("emulated file handler: symlink resolution failed", "pid", pid, "error", err, "session_id", sessID)
 		if h.enforce {

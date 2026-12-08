@@ -5,6 +5,7 @@ package unix
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -47,6 +48,36 @@ func TestHandleFileNotificationEmulated_NoFollowDoesNotTruncateTarget(t *testing
 	assert.Equal(t, contents, got)
 	assert.True(t, shouldFallbackToContinue(unix.SYS_OPENAT, uint32(req.Data.Args[2]), 0),
 		"the kernel must enforce O_NOFOLLOW on the original pathname")
+}
+
+func TestHandleFileNotification_Openat2NoSymlinksChecksLeaf(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, nil, 0o600))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(target, link))
+	path, err := unix.BytePtrFromString(link)
+	require.NoError(t, err)
+	how := unix.OpenHow{Flags: unix.O_WRONLY, Resolve: unix.RESOLVE_NO_SYMLINKS}
+
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			h := NewFileHandler(&mockFilePolicy{}, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_OPENAT2)
+			req.Data.Args = []uint64{fdcwdUint64(), uint64(uintptr(unsafe.Pointer(path))), uint64(uintptr(unsafe.Pointer(&how))), uint64(unsafe.Sizeof(how)), 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1)
+			assert.Equal(t, link, emitter.events[0].Path)
+		})
+	}
+	runtime.KeepAlive(path)
+	runtime.KeepAlive(&how)
 }
 
 func TestServeNotify_RoutesExecve(t *testing.T) {

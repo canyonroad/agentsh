@@ -121,7 +121,8 @@ type FileArgs struct {
 	PathPtr2      uint64
 
 	// For openat2: pointer to open_how struct in tracee memory.
-	HowPtr uint64
+	HowPtr       uint64
+	ResolveFlags uint64
 
 	// HasFdPath means Arg0 is a file descriptor whose path must be resolved
 	// from /proc/<pid>/fd/<n> (ftruncate), not a path pointer.
@@ -271,9 +272,9 @@ func readOpenHow(pid int, howPtr uint64) (flags uint64, mode uint64, err error) 
 // readOpenHowWithFallback is like readOpenHow but falls back to /proc/<pid>/mem
 // when ProcessVMReadv fails. Use when openat2 flag parsing must succeed to
 // evaluate file policy (deny rules cannot be checked without knowing the flags).
-func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64, err error) {
+func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64, resolve uint64, err error) {
 	if howPtr == 0 {
-		return 0, 0, ErrNullPtr
+		return 0, 0, 0, ErrNullPtr
 	}
 
 	var buf [24]byte
@@ -284,13 +285,14 @@ func readOpenHowWithFallback(pid int, howPtr uint64) (flags uint64, mode uint64,
 	if err != nil || n != 24 {
 		n, ferr := readProcMemStrict(pid, howPtr, buf[:])
 		if ferr != nil || n != 24 {
-			return 0, 0, fmt.Errorf("%w: open_how: process_vm_readv: %v, /proc/mem: %v", ErrReadMemory, err, ferr)
+			return 0, 0, 0, fmt.Errorf("%w: open_how: process_vm_readv: %v, /proc/mem: %v", ErrReadMemory, err, ferr)
 		}
 	}
 
 	flags = *(*uint64)(unsafe.Pointer(&buf[0]))
 	mode = *(*uint64)(unsafe.Pointer(&buf[8]))
-	return flags, mode, nil
+	resolve = *(*uint64)(unsafe.Pointer(&buf[16]))
+	return flags, mode, resolve, nil
 }
 
 // readOpenHowResolve reads only the resolve field (offset 16) from the
@@ -428,9 +430,24 @@ func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 // resolveTraceeSymlink follows symlinks in the tracee's filesystem view, so a
 // rule matches the inode the kernel actually touches. A path that does not
 // exist yet resolves through its parent, keeping the basename.
-func resolveTraceeSymlink(pid int, path string) (string, error) {
+func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error) {
 	if !filepath.IsAbs(path) {
 		return path, nil
+	}
+	var base string
+	if !followLeaf {
+		base = filepath.Base(path)
+		path = filepath.Dir(path)
+	}
+	// Only resolve a descriptor alias at the leaf when the syscall follows it.
+	if resolved, wasProcFD := resolveProcFD(pid, path); wasProcFD {
+		path = resolved
+	}
+	for _, alias := range []string{"/proc/self", "/proc/thread-self"} {
+		if path == alias || strings.HasPrefix(path, alias+string(filepath.Separator)) {
+			path = filepath.Join("/proc", strconv.Itoa(pid), strings.TrimPrefix(path, alias))
+			break
+		}
 	}
 	// Resolve the magic link itself first: EvalSymlinks("/proc/<pid>/root/...")
 	// can mis-handle it (gVisor), which would silently return the link path.
@@ -461,11 +478,32 @@ func resolveTraceeSymlink(pid int, path string) (string, error) {
 	if !strings.HasPrefix(rel, string(filepath.Separator)) {
 		rel = string(filepath.Separator) + rel
 	}
-	return rel, nil
+	return filepath.Join(rel, base), nil
 }
 
-func resolveFileSymlinks(pid int, syscall int32, path, path2 string) (string, string, bool, error) {
-	resolved, err := resolveTraceeSymlink(pid, path)
+func fileSyscallFollowsLeaf(nr int32, flags uint32, resolveFlags uint64) bool {
+	if isOpenSyscall(nr) {
+		return flags&unix.O_NOFOLLOW == 0 && flags&(unix.O_CREAT|unix.O_EXCL) != unix.O_CREAT|unix.O_EXCL &&
+			(nr != unix.SYS_OPENAT2 || resolveFlags&unix.RESOLVE_NO_SYMLINKS == 0)
+	}
+	switch nr {
+	case unix.SYS_READLINKAT:
+		return false
+	case unix.SYS_LINKAT:
+		return flags&unix.AT_SYMLINK_FOLLOW != 0
+	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2, unix.SYS_FCHOWNAT, unix.SYS_UTIMENSAT:
+		return flags&unix.AT_SYMLINK_NOFOLLOW == 0
+	}
+	switch syscallToOperation(nr, flags) {
+	case "delete", "rmdir", "rename", "link", "mkdir", "mknod", "symlink":
+		return false
+	default:
+		return true
+	}
+}
+
+func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {
+	resolved, err := resolveTraceeSymlink(pid, path, fileSyscallFollowsLeaf(syscall, fileArgs.Flags, fileArgs.ResolveFlags))
 	if err != nil {
 		return "", "", false, err
 	}
@@ -473,7 +511,7 @@ func resolveFileSymlinks(pid int, syscall int32, path, path2 string) (string, st
 	if path2 == "" {
 		return resolved, "", symlinkSnapshot, nil
 	}
-	resolved2, err := resolveTraceeSymlink(pid, path2)
+	resolved2, err := resolveTraceeSymlink(pid, path2, false)
 	if err != nil {
 		return "", "", false, err
 	}

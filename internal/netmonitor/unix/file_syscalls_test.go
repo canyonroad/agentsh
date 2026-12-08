@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -616,7 +617,7 @@ func TestTruncateSyscalls(t *testing.T) {
 // The root prefix must not be stripped into a relative path: the file handler
 // allows non-absolute paths without evaluating them.
 func TestResolveTraceeSymlinkKeepsAbsolute(t *testing.T) {
-	target, err := resolveTraceeSymlink(os.Getpid(), "/etc/hostname")
+	target, err := resolveTraceeSymlink(os.Getpid(), "/etc/hostname", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +626,7 @@ func TestResolveTraceeSymlinkKeepsAbsolute(t *testing.T) {
 	}
 }
 
-func TestResolveFileSymlinks_AllFileSyscalls(t *testing.T) {
+func TestResolveFileSymlinks_SyscallLeafSemantics(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	if err := os.WriteFile(target, []byte("test"), 0o600); err != nil {
@@ -635,32 +636,112 @@ func TestResolveFileSymlinks_AllFileSyscalls(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-
-	syscalls := []int32{
-		unix.SYS_OPENAT, unix.SYS_OPENAT2,
-		unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMODAT, unix.SYS_FCHOWNAT,
-		unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
-		unix.SYS_READLINKAT, unix.SYS_MKNODAT,
-		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE,
+	parent := filepath.Join(t.TempDir(), "parent")
+	if err := os.Symlink(dir, parent); err != nil {
+		t.Fatal(err)
 	}
-	syscalls = append(syscalls, legacyFileSyscallList()...)
-	for _, syscall := range syscalls {
-		t.Run(fileSyscallName(syscall), func(t *testing.T) {
-			resolved, _, _, err := resolveFileSymlinks(os.Getpid(), syscall, link, "")
+	path := filepath.Join(parent, "link")
+
+	tests := []struct {
+		name    string
+		nr      int32
+		flags   uint32
+		resolve uint64
+		follow  bool
+		second  bool
+	}{
+		{"openat", unix.SYS_OPENAT, 0, 0, true, false},
+		{"openat nofollow", unix.SYS_OPENAT, unix.O_NOFOLLOW, 0, false, false},
+		{"openat exclusive create", unix.SYS_OPENAT, unix.O_CREAT | unix.O_EXCL, 0, false, false},
+		{"openat2", unix.SYS_OPENAT2, 0, 0, true, false},
+		{"openat2 no symlinks", unix.SYS_OPENAT2, 0, unix.RESOLVE_NO_SYMLINKS, false, false},
+		{"openat2 nofollow", unix.SYS_OPENAT2, unix.O_NOFOLLOW, 0, false, false},
+		{"unlinkat", unix.SYS_UNLINKAT, 0, 0, false, false},
+		{"unlinkat removedir", unix.SYS_UNLINKAT, unix.AT_REMOVEDIR, 0, false, false},
+		{"mkdirat", unix.SYS_MKDIRAT, 0, 0, false, false},
+		{"renameat", unix.SYS_RENAMEAT, 0, 0, false, true},
+		{"renameat2", unix.SYS_RENAMEAT2, 0, 0, false, true},
+		{"linkat", unix.SYS_LINKAT, 0, 0, false, true},
+		{"linkat follow source", unix.SYS_LINKAT, unix.AT_SYMLINK_FOLLOW, 0, true, true},
+		{"symlinkat", unix.SYS_SYMLINKAT, 0, 0, false, false},
+		{"mknodat", unix.SYS_MKNODAT, 0, 0, false, false},
+		{"fchmodat", unix.SYS_FCHMODAT, 0, 0, true, false},
+		{"fchownat", unix.SYS_FCHOWNAT, 0, 0, true, false},
+		{"fchownat nofollow", unix.SYS_FCHOWNAT, unix.AT_SYMLINK_NOFOLLOW, 0, false, false},
+		{"statx", unix.SYS_STATX, 0, 0, true, false},
+		{"statx nofollow", unix.SYS_STATX, unix.AT_SYMLINK_NOFOLLOW, 0, false, false},
+		{"newfstatat", unix.SYS_NEWFSTATAT, 0, 0, true, false},
+		{"newfstatat nofollow", unix.SYS_NEWFSTATAT, unix.AT_SYMLINK_NOFOLLOW, 0, false, false},
+		{"faccessat2", unix.SYS_FACCESSAT2, 0, 0, true, false},
+		{"faccessat2 nofollow", unix.SYS_FACCESSAT2, unix.AT_SYMLINK_NOFOLLOW, 0, false, false},
+		{"readlinkat", unix.SYS_READLINKAT, 0, 0, false, false},
+		{"utimensat", unix.SYS_UTIMENSAT, 0, 0, true, false},
+		{"utimensat nofollow", unix.SYS_UTIMENSAT, unix.AT_SYMLINK_NOFOLLOW, 0, false, false},
+		{"truncate", unix.SYS_TRUNCATE, 0, 0, true, false},
+		{"ftruncate", unix.SYS_FTRUNCATE, 0, 0, true, false},
+		{"fchmod", unix.SYS_FCHMOD, 0, 0, true, false},
+		{"fchown", unix.SYS_FCHOWN, 0, 0, true, false},
+		{"setxattr", unix.SYS_SETXATTR, 0, 0, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var path2 string
+			if tt.second {
+				path2 = path
+			}
+			resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{Flags: tt.flags, ResolveFlags: tt.resolve}, path, path2)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if resolved != target {
-				t.Fatalf("resolved %q, want %q", resolved, target)
+			want := link
+			if tt.follow {
+				want = target
 			}
+			assert.Equal(t, want, resolved)
+			if tt.second {
+				assert.Equal(t, link, resolved2, "destination must not follow the leaf")
+			}
+		})
+	}
+	for _, nr := range legacyFileSyscallList() {
+		t.Run(fileSyscallName(nr), func(t *testing.T) {
+			resolved, resolved2, _, err := resolveFileSymlinks(os.Getpid(), nr, FileArgs{}, path, path)
+			assert.NoError(t, err)
+			want := link
+			switch fileSyscallName(nr) {
+			case "open", "creat", "chmod", "chown":
+				want = target
+			}
+			assert.Equal(t, want, resolved)
+			assert.Equal(t, link, resolved2)
+		})
+	}
+}
+
+func TestResolveFileSymlinks_ProcFDLeafSemantics(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "target")
+	require.NoError(t, err)
+	defer file.Close()
+	alias := filepath.Join("/proc", "self", "fd", fmt.Sprint(file.Fd()))
+	entry := filepath.Join("/proc", fmt.Sprint(os.Getpid()), "fd", fmt.Sprint(file.Fd()))
+	for _, tt := range []struct {
+		nr   int32
+		want string
+	}{
+		{unix.SYS_OPENAT, file.Name()},
+		{unix.SYS_UNLINKAT, entry},
+		{unix.SYS_READLINKAT, entry},
+	} {
+		t.Run(fileSyscallName(tt.nr), func(t *testing.T) {
+			got, _, _, err := resolveFileSymlinks(os.Getpid(), tt.nr, FileArgs{}, alias, "")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
 
 func TestResolveFileSymlinks_ReportsResolutionFailure(t *testing.T) {
-	_, _, _, err := resolveFileSymlinks(-1, unix.SYS_OPENAT, "/tmp/link", "")
+	_, _, _, err := resolveFileSymlinks(-1, unix.SYS_OPENAT, FileArgs{}, filepath.Join(t.TempDir(), "link"), "")
 	if err == nil {
 		t.Fatal("expected resolution error")
 	}
