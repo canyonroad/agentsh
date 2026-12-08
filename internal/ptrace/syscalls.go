@@ -11,9 +11,11 @@ func isExecveSyscall(nr int) bool {
 func isFileSyscall(nr int) bool {
 	switch nr {
 	case unix.SYS_OPENAT, unix.SYS_OPENAT2, unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2, unix.SYS_FCHOWNAT,
-		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT:
+		unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
+		unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
+		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR:
 		return true
 	}
 	return isLegacyFileSyscall(nr)
@@ -69,9 +71,11 @@ func narrowTracedSyscallNumbers(cfg *TracerConfig) []int {
 	if cfg.TraceFile {
 		nums = append(nums,
 			unix.SYS_OPENAT, unix.SYS_OPENAT2, unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-			unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-			unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2, unix.SYS_FCHOWNAT,
+			unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+			unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
+			unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 			unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
+			unix.SYS_UTIMENSAT, unix.SYS_SETXATTR,
 		)
 		nums = append(nums, legacyFileSyscalls()...)
 	}
@@ -106,9 +110,11 @@ func narrowTracedSyscallNumbers(cfg *TracerConfig) []int {
 func AllFileSyscalls() []int {
 	nums := []int{
 		unix.SYS_OPENAT, unix.SYS_OPENAT2, unix.SYS_UNLINKAT, unix.SYS_MKDIRAT,
-		unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
-		unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2, unix.SYS_FCHOWNAT,
+		unix.SYS_RENAMEAT, unix.SYS_RENAMEAT2, unix.SYS_LINKAT, unix.SYS_SYMLINKAT,
+		unix.SYS_FCHMOD, unix.SYS_FCHMODAT, unix.SYS_FCHMODAT2,
+		unix.SYS_FCHOWN, unix.SYS_FCHOWNAT,
 		unix.SYS_TRUNCATE, unix.SYS_FTRUNCATE, unix.SYS_MKNODAT,
+		unix.SYS_UTIMENSAT, unix.SYS_SETXATTR,
 	}
 	nums = append(nums, legacyFileSyscalls()...)
 	return nums

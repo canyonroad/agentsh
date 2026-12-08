@@ -19,6 +19,7 @@ func legacyFileSyscallList() []int32 {
 		unix.SYS_CREAT,
 		unix.SYS_MKDIR,
 		unix.SYS_RMDIR,
+		unix.SYS_MKNOD,
 		unix.SYS_UNLINK,
 		unix.SYS_RENAME,
 		unix.SYS_LINK,
@@ -36,7 +37,7 @@ func legacyFlaggedOpenSyscallList() []int32 {
 func isLegacyFileSyscall(nr int32) bool {
 	switch nr {
 	case unix.SYS_OPEN, unix.SYS_CREAT,
-		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_UNLINK,
+		unix.SYS_MKDIR, unix.SYS_RMDIR, unix.SYS_MKNOD, unix.SYS_UNLINK,
 		unix.SYS_RENAME, unix.SYS_LINK, unix.SYS_SYMLINK,
 		unix.SYS_CHMOD, unix.SYS_CHOWN:
 		return true
@@ -81,6 +82,13 @@ func extractLegacyFileArgs(args SyscallArgs) FileArgs {
 		return FileArgs{
 			Dirfd:   int32(unix.AT_FDCWD),
 			PathPtr: args.Arg0,
+		}
+
+	case unix.SYS_MKNOD:
+		return FileArgs{
+			Dirfd:   int32(unix.AT_FDCWD),
+			PathPtr: args.Arg0,
+			Mode:    uint32(args.Arg1),
 		}
 
 	case unix.SYS_UNLINK:
@@ -159,6 +167,8 @@ func legacySyscallToOperation(nr int32, flags uint32) string {
 		return "mkdir"
 	case unix.SYS_RMDIR:
 		return "rmdir"
+	case unix.SYS_MKNOD:
+		return "mknod"
 	case unix.SYS_UNLINK:
 		return "delete"
 	case unix.SYS_RENAME:
@@ -187,6 +197,8 @@ func legacyFileSyscallName(nr int32) string {
 		return "mkdir"
 	case unix.SYS_RMDIR:
 		return "rmdir"
+	case unix.SYS_MKNOD:
+		return "mknod"
 	case unix.SYS_UNLINK:
 		return "unlink"
 	case unix.SYS_RENAME:

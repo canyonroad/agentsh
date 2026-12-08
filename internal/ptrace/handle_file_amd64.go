@@ -18,6 +18,8 @@ func syscallToOperationLegacy(nr int, flags int) string {
 		return "rename"
 	case unix.SYS_MKDIR:
 		return "mkdir"
+	case unix.SYS_MKNOD:
+		return "mknod"
 	case unix.SYS_LINK:
 		return "link"
 	case unix.SYS_SYMLINK:
