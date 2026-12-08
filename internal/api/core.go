@@ -227,6 +227,7 @@ func (a *App) setupSeccompWrapper(req types.ExecRequest, sessionID string, s *se
 		notifyPolicy:     sessionPolicy,
 		notifyStore:      a.store,
 		notifyBroker:     a.broker,
+		approvals:        a.approvals,
 		origCommand:      origCommand, // Store original command for signal registry
 		fileMonitorCfg:   a.cfg.Sandbox.Seccomp.FileMonitor,
 		landlockEnabled:  a.cfg.Landlock.Enabled,

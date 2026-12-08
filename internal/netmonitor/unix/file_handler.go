@@ -3,6 +3,7 @@
 package unix
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -23,6 +24,21 @@ type FilePolicyDecision struct {
 	EffectiveDecision string
 	Rule              string
 	Message           string
+}
+
+// FileApprovalRequest contains the file operation shown to an approver.
+type FileApprovalRequest struct {
+	SessionID string
+	Path      string
+	Path2     string
+	Operation string
+	Rule      string
+	Message   string
+}
+
+// FileApprovalRequester resolves approve decisions synchronously.
+type FileApprovalRequester interface {
+	RequestFileApproval(ctx context.Context, req FileApprovalRequest) (bool, error)
 }
 
 // FileRequest holds the parsed context for a file syscall notification.
@@ -60,6 +76,7 @@ type FileHandler struct {
 	policy      FilePolicyChecker
 	registry    *MountRegistry
 	emitter     Emitter
+	approver    FileApprovalRequester
 	enforce     bool
 	emulateOpen bool // When true, supervisor emulates openat via AddFD
 }
@@ -72,6 +89,11 @@ func NewFileHandler(policy FilePolicyChecker, registry *MountRegistry, emitter E
 		emitter:  emitter,
 		enforce:  enforce,
 	}
+}
+
+// SetApprover wires the approval manager used for approve decisions.
+func (h *FileHandler) SetApprover(approver FileApprovalRequester) {
+	h.approver = approver
 }
 
 // SetEmulateOpen enables or disables openat AddFD emulation.
@@ -92,6 +114,11 @@ func (h *FileHandler) EmulateOpen() bool {
 //  2. Path under FUSE mount -> audit-only (FUSE handles enforcement).
 //  3. Otherwise -> full enforcement based on policy decision and enforce flag.
 func (h *FileHandler) Handle(req FileRequest) (FileResult, *types.Event) {
+	return h.HandleContext(context.Background(), req)
+}
+
+// HandleContext evaluates a file request and blocks on approve decisions.
+func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileResult, *types.Event) {
 	// 0. Pseudo-paths (pipe:[...], socket:[...], anon_inode:[...]) resolve
 	//    from /proc/<pid>/fd/<N> for non-filesystem fds. They are not
 	//    filesystem objects and cannot match path-based policy rules —
@@ -133,14 +160,42 @@ func (h *FileHandler) Handle(req FileRequest) (FileResult, *types.Event) {
 
 	// 3. Full enforcement path.
 	dec := h.policy.CheckFile(req.Path, req.Operation)
+	approvalPath := req.Path
 
 	// For dual-path syscalls (rename, link), also check the second path.
 	if req.Path2 != "" {
 		dec2 := h.policy.CheckFile(req.Path2, req.Operation)
-		// If either path is denied, the combined decision is deny.
-		if dec2.EffectiveDecision == "deny" {
+		// Deny takes precedence; otherwise either path can require approval.
+		if dec2.EffectiveDecision == "deny" || (dec.EffectiveDecision != "deny" && dec2.EffectiveDecision == "approve") {
 			dec = dec2
+			approvalPath = req.Path2
 		}
+	}
+
+	if dec.Decision == "approve" && dec.EffectiveDecision == "approve" {
+		if !h.enforce {
+			return FileResult{Action: ActionContinue}, h.buildFileEvent(req, dec, false, false)
+		}
+		approved := false
+		if h.approver != nil {
+			var err error
+			approved, err = h.approver.RequestFileApproval(ctx, FileApprovalRequest{
+				SessionID: req.SessionID,
+				Path:      approvalPath,
+				Path2:     req.Path2,
+				Operation: req.Operation,
+				Rule:      dec.Rule,
+				Message:   dec.Message,
+			})
+			if err != nil {
+				approved = false
+			}
+		}
+		if !approved {
+			dec.EffectiveDecision = "deny"
+			return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}, h.buildFileEvent(req, dec, true, false)
+		}
+		dec.EffectiveDecision = "allow"
 	}
 
 	if dec.EffectiveDecision == "deny" {

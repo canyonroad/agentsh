@@ -4,6 +4,7 @@ package unix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -33,6 +34,17 @@ func (m *mockFilePolicy) CheckFile(path, operation string) FilePolicyDecision {
 // mockFileEmitter captures events for verification.
 type mockFileEmitter struct {
 	events []types.Event
+}
+
+type mockFileApprover struct {
+	approved bool
+	err      error
+	request  FileApprovalRequest
+}
+
+func (m *mockFileApprover) RequestFileApproval(_ context.Context, req FileApprovalRequest) (bool, error) {
+	m.request = req
+	return m.approved, m.err
 }
 
 func (m *mockFileEmitter) AppendEvent(_ context.Context, ev types.Event) error {
@@ -139,6 +151,50 @@ func TestFileHandler_DenyWithoutFUSE(t *testing.T) {
 	ev0 := emitter.events[0]
 	if ev0.EffectiveAction != "blocked" {
 		t.Errorf("expected EffectiveAction 'blocked', got %q", ev0.EffectiveAction)
+	}
+}
+
+func TestFileHandler_ApproveRequiresApproval(t *testing.T) {
+	policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+		"/workspace/output.txt": {
+			Decision:          "approve",
+			EffectiveDecision: "approve",
+			Rule:              "approve-writes",
+			Message:           "confirm write",
+		},
+	}}
+	req := FileRequest{
+		PID:       1234,
+		Syscall:   int32(unix.SYS_OPENAT),
+		Path:      "/workspace/output.txt",
+		Operation: "write",
+		Flags:     unix.O_WRONLY,
+		SessionID: "sess-1",
+	}
+
+	tests := []struct {
+		name     string
+		approver *mockFileApprover
+		want     string
+	}{
+		{name: "nil manager denies", want: ActionDeny},
+		{name: "timeout denies", approver: &mockFileApprover{err: errors.New("timeout")}, want: ActionDeny},
+		{name: "rejection denies", approver: &mockFileApprover{}, want: ActionDeny},
+		{name: "approval allows", approver: &mockFileApprover{approved: true}, want: ActionContinue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewFileHandler(policy, nil, nil, true)
+			if tt.approver != nil {
+				h.SetApprover(tt.approver)
+			}
+			result, _ := h.HandleContext(context.Background(), req)
+			assert.Equal(t, tt.want, result.Action)
+			if tt.approver != nil {
+				assert.Equal(t, req.Path, tt.approver.request.Path)
+				assert.Equal(t, req.SessionID, tt.approver.request.SessionID)
+			}
+		})
 	}
 }
 

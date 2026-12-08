@@ -591,7 +591,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		SessionID:       sessID,
 	}
 
-	result, ev := h.Handle(frequest)
+	result, ev := h.HandleContext(goCtx, frequest)
 
 	if result.Action == ActionDeny {
 		if err := NotifRespondDeny(int(fd), req.ID, result.Errno); err != nil {
@@ -771,7 +771,7 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 		}
 	}
 
-	result, ev := h.Handle(frequest)
+	result, ev := h.HandleContext(goCtx, frequest)
 
 	// Defer event emission so it runs after the notify response, avoiding
 	// blocking the traced process on audit I/O.
