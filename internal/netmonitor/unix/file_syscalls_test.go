@@ -614,6 +614,23 @@ func TestTruncateSyscalls(t *testing.T) {
 	assert.Equal(t, int32(unix.AT_FDCWD), pargs.Dirfd)
 }
 
+func TestExtractFileArgs_UtimensatNullPath(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "futimens")
+	require.NoError(t, err)
+	defer file.Close()
+	args := extractFileArgs(SyscallArgs{Nr: unix.SYS_UTIMENSAT, Arg0: uint64(file.Fd())})
+	assert.True(t, args.HasFdPath)
+	assert.Equal(t, int32(file.Fd()), args.FdPath)
+	path, err := resolveFileArgsPath(os.Getpid(), args)
+	require.NoError(t, err)
+	assert.Equal(t, file.Name(), path)
+
+	args = extractFileArgs(SyscallArgs{Nr: unix.SYS_UTIMENSAT, Arg0: fdcwdUint64(), Arg1: 0x1000, Arg3: unix.AT_SYMLINK_NOFOLLOW})
+	assert.False(t, args.HasFdPath, "non-NULL pathnames still use path-based resolution")
+	assert.Equal(t, uint64(0x1000), args.PathPtr)
+	assert.Equal(t, uint32(unix.AT_SYMLINK_NOFOLLOW), args.Flags)
+}
+
 // The root prefix must not be stripped into a relative path: the file handler
 // allows non-absolute paths without evaluating them.
 func TestResolveTraceeSymlinkKeepsAbsolute(t *testing.T) {

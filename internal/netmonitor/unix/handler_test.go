@@ -100,6 +100,34 @@ func TestHandleFileNotificationEmulated_DanglingSymlinkCannotCreateTarget(t *tes
 	assert.True(t, os.IsNotExist(err), "create through a dangling leaf must not bypass target policy")
 }
 
+func TestHandleFileNotification_FutimensUsesFDPolicy(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "futimens")
+	require.NoError(t, err)
+	defer file.Close()
+	for _, emulated := range []bool{false, true} {
+		t.Run(fmt.Sprint("emulated=", emulated), func(t *testing.T) {
+			emitter := &mockFileEmitter{}
+			policy := &mockFilePolicy{decisions: map[string]FilePolicyDecision{
+				file.Name(): {Decision: "deny", EffectiveDecision: "deny", Rule: "deny-timestamps"},
+			}}
+			h := NewFileHandler(policy, nil, emitter, true)
+			req := &seccomp.ScmpNotifReq{Pid: uint32(os.Getpid())}
+			req.Data.Syscall = seccomp.ScmpSyscall(unix.SYS_UTIMENSAT)
+			req.Data.Args = []uint64{uint64(file.Fd()), 0, 0, 0, 0, 0}
+			if emulated {
+				handleFileNotificationEmulated(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			} else {
+				handleFileNotification(context.Background(), seccomp.ScmpFd(-1), req, h, "test")
+			}
+			require.Len(t, emitter.events, 1, "futimens must reach policy evaluation, not fail reading NULL")
+			assert.Equal(t, file.Name(), emitter.events[0].Path)
+			assert.Equal(t, "blocked", emitter.events[0].EffectiveAction)
+			require.NotNil(t, emitter.events[0].Policy)
+			assert.Equal(t, "deny-timestamps", emitter.events[0].Policy.Rule)
+		})
+	}
+}
+
 func TestServeNotify_RoutesExecve(t *testing.T) {
 	// Verify the routing logic is correct
 	assert.True(t, IsExecveSyscall(unix.SYS_EXECVE))

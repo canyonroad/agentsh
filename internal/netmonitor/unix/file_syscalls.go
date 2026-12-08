@@ -226,6 +226,10 @@ func extractFileArgs(args SyscallArgs) FileArgs {
 	case unix.SYS_MKNODAT:
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Mode: uint32(args.Arg2)}
 	case unix.SYS_UTIMENSAT:
+		// futimens uses utimensat(fd, NULL, times, 0), without AT_EMPTY_PATH.
+		if args.Arg1 == 0 {
+			return FileArgs{HasFdPath: true, FdPath: int32(args.Arg0), Flags: uint32(args.Arg3)}
+		}
 		return FileArgs{Dirfd: int32(args.Arg0), PathPtr: args.Arg1, Flags: uint32(args.Arg3)}
 	case unix.SYS_SETXATTR:
 		return FileArgs{Dirfd: int32(unix.AT_FDCWD), PathPtr: args.Arg0}
@@ -416,7 +420,7 @@ func fileSyscallName(nr int32) string {
 }
 
 // resolveFileArgsPath resolves the subject path of a file syscall, using the fd
-// when the syscall carries one (ftruncate) instead of a path pointer.
+// when the syscall carries one (e.g. ftruncate or futimens) instead of a path pointer.
 func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 	if !fileArgs.HasFdPath {
 		return resolvePathAt(pid, fileArgs.Dirfd, fileArgs.PathPtr)
