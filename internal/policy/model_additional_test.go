@@ -27,6 +27,25 @@ func TestPolicyValidateCommandRuleSelectors(t *testing.T) {
 			},
 		},
 		{
+			// Explicit empty selector is a deliberate allow-all (used by shipped configs).
+			name: "explicit empty commands is allow-all",
+			rule: CommandRule{
+				Name:     "allow-all",
+				Commands: []string{},
+				Decision: "allow",
+				Context:  DefaultContext(),
+			},
+		},
+		{
+			name: "wildcard command selector",
+			rule: CommandRule{
+				Name:     "allow-all",
+				Commands: []string{"*"},
+				Decision: "allow",
+				Context:  DefaultContext(),
+			},
+		},
+		{
 			name: "path command selector",
 			rule: CommandRule{
 				Name:     "allow-system-git",
