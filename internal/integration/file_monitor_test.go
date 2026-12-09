@@ -181,8 +181,9 @@ func TestFileMonitor_ReadAllowed(t *testing.T) {
 		}
 	})
 
-	// Test 5: write to workspace should succeed (allowed by allow-workspace rule)
-	t.Run("write_workspace_file", func(t *testing.T) {
+	// Test 5: a policy-allowed path-based write is still denied because this
+	// seccomp-only setup cannot bind the checked path to the executed object.
+	t.Run("write_workspace_file_denied_by_race_guard", func(t *testing.T) {
 		execCtx, cancel := context.WithTimeout(ctx, execTimeout)
 		defer cancel()
 
@@ -197,19 +198,13 @@ func TestFileMonitor_ReadAllowed(t *testing.T) {
 			}
 			t.Fatalf("Exec write workspace: %v", err)
 		}
-		if result.Result.ExitCode != 0 {
-			t.Errorf("write to /workspace should succeed: exit=%d stderr=%q",
-				result.Result.ExitCode, result.Result.Stderr)
-		} else {
-			stdout := strings.TrimSpace(result.Result.Stdout)
-			if stdout != "test_content" {
-				t.Errorf("expected 'test_content', got %q", stdout)
-			}
+		if result.Result.ExitCode == 0 {
+			t.Errorf("racy write to /workspace should be denied: stdout=%q", result.Result.Stdout)
 		}
 	})
 
-	// Test 6: write to /tmp should succeed (allowed by allow-tmp rule)
-	t.Run("write_tmp_file", func(t *testing.T) {
+	// Test 6: the same applies to /tmp when seccomp is the only enforcer.
+	t.Run("write_tmp_file_denied_by_race_guard", func(t *testing.T) {
 		execCtx, cancel := context.WithTimeout(ctx, execTimeout)
 		defer cancel()
 
@@ -224,14 +219,8 @@ func TestFileMonitor_ReadAllowed(t *testing.T) {
 			}
 			t.Fatalf("Exec write tmp: %v", err)
 		}
-		if result.Result.ExitCode != 0 {
-			t.Errorf("write to /tmp should succeed: exit=%d stderr=%q",
-				result.Result.ExitCode, result.Result.Stderr)
-		} else {
-			stdout := strings.TrimSpace(result.Result.Stdout)
-			if stdout != "tmp_content" {
-				t.Errorf("expected 'tmp_content', got %q", stdout)
-			}
+		if result.Result.ExitCode == 0 {
+			t.Errorf("racy write to /tmp should be denied: stdout=%q", result.Result.Stdout)
 		}
 	})
 
