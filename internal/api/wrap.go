@@ -279,6 +279,7 @@ func (a *App) wrapInitCore(s *session.Session, sessionID string, req types.WrapI
 		return types.WrapInitResponse{
 			PtraceMode:            true,
 			SafeToBypassShellShim: true,
+			ShimToken:             s.ShimToken(),
 			NotifySocket:          notifySocketPath,
 			EnvInject:             mergeEnvInject(a.cfg, a.policyEngineFor(s)),
 			EnvPolicy:             a.wrapEnvPolicyWire(s, req),
@@ -504,6 +505,7 @@ func (a *App) wrapInitCore(s *session.Session, sessionID string, req types.WrapI
 
 	return types.WrapInitResponse{
 		SafeToBypassShellShim: execveEnabled,
+		ShimToken:             s.ShimToken(),
 		WrapperBinary:         wrapperPath,
 		StubBinary:            stubPath,
 		SeccompConfig:         string(cfgJSON),

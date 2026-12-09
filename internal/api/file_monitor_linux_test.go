@@ -19,6 +19,7 @@ import (
 	"github.com/agentsh/agentsh/internal/store/composite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -125,6 +126,8 @@ func TestCreateFileHandler_DestinationApprovalPreservesOperands(t *testing.T) {
 		Enabled:            boolPtr(true),
 		EnforceWithoutFUSE: boolPtr(true),
 		OpenatEmulation:    boolPtr(false),
+		// This test exercises approval operands, not the strict race guard.
+		AllowRacyMutations: boolPtr(true),
 	}, engine, nil, false, mgr)
 	require.NotNil(t, handler)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -152,6 +155,38 @@ func TestCreateFileHandler_DestinationApprovalPreservesOperands(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("file operation did not resume")
 	}
+}
+
+func TestCreateFileHandler_StrictMutationDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "victim")
+	engine, err := policy.NewEngine(&policy.Policy{
+		Version: 1,
+		Name:    "strict-mutations",
+		FileRules: []policy.FileRule{
+			{Name: "allow-victim", Paths: []string{path}, Decision: "allow"},
+		},
+	}, true, true)
+	require.NoError(t, err)
+
+	cfg := config.SandboxSeccompFileMonitorConfig{
+		Enabled:            boolPtr(true),
+		EnforceWithoutFUSE: boolPtr(true),
+		OpenatEmulation:    boolPtr(false),
+	}
+	handler := createFileHandler(cfg, engine, nil, false, nil)
+	require.NotNil(t, handler)
+	res, _ := handler.Handle(unixmon.FileRequest{
+		SessionID: "strict-test", Path: path, Operation: "delete", Syscall: unix.SYS_UNLINKAT,
+	})
+	assert.Equal(t, unixmon.ActionDeny, res.Action, "unbound path mutations must fail closed by default")
+
+	cfg.AllowRacyMutations = boolPtr(true)
+	legacy := createFileHandler(cfg, engine, nil, false, nil)
+	require.NotNil(t, legacy)
+	res, _ = legacy.Handle(unixmon.FileRequest{
+		SessionID: "strict-test", Path: path, Operation: "delete", Syscall: unix.SYS_UNLINKAT,
+	})
+	assert.Equal(t, unixmon.ActionContinue, res.Action, "explicit opt-out must restore legacy behavior")
 }
 
 func TestFilePolicyEngineWrapper_CheckFile(t *testing.T) {

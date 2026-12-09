@@ -32,6 +32,10 @@ sandbox:
       enforce_without_fuse: true
       intercept_metadata: false
       write_only_opens: true  # default: true when intercept_metadata is false
+      # Path-based mutations cannot be atomically bound to the object seccomp
+      # checked. They fail closed unless FUSE handles the path or the syscall
+      # already operates on an fd. Set true only for legacy compatibility.
+      allow_racy_mutations: false
 
     syscalls:
       default_action: allow  # allow | block
@@ -77,6 +81,8 @@ sandbox:
 File monitoring uses `SECCOMP_RET_USER_NOTIF` to evaluate filesystem policy for file syscalls. When `write_only_opens` is true, the seccomp filter only traps `openat` and legacy `open` calls whose flags request write/create behavior (`O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TMPFILE`, `O_TRUNC`, or `O_APPEND`). Read-only opens stay on the kernel fast path and do not emit file-open events.
 
 `openat2` is still trapped when file monitoring is enabled because its flags live in the user-space `open_how` struct; seccomp-BPF cannot dereference that pointer safely in the kernel filter.
+
+When enforcement is active, path-based mutations that seccomp cannot bind to the checked object fail closed outside FUSE-managed paths. This closes the race where a sibling thread changes a path after the policy check but before `SECCOMP_USER_NOTIF_FLAG_CONTINUE`. Fd-bound operations (`ftruncate`, `fchmod`, `fsetxattr`, `futimens`, etc.) and read-only operations continue normally. Set `allow_racy_mutations: true` only when compatibility is more important than this boundary; it restores the previous racy `CONTINUE` behavior.
 
 ## Signal Interception
 

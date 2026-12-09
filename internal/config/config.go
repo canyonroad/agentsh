@@ -575,6 +575,10 @@ type SandboxSeccompFileMonitorConfig struct {
 	WriteOnlyOpens     *bool `yaml:"write_only_opens"`
 	OpenatEmulation    *bool `yaml:"openat_emulation"`
 	BlockIOUring       *bool `yaml:"block_io_uring"`
+	// AllowRacyMutations restores the legacy CONTINUE behavior for mutations
+	// that cannot be bound to the path seccomp checked. The default (false)
+	// fails those mutations closed when enforcement is active.
+	AllowRacyMutations *bool `yaml:"allow_racy_mutations"`
 }
 
 // SandboxSeccompSocketFamilyConfig describes one blocked socket family entry.

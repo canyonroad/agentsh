@@ -38,6 +38,30 @@ func TestMergeEnv_MarksInSession(t *testing.T) {
 	}
 }
 
+func TestMergeEnv_MarksInSessionWithVerifiableCredential(t *testing.T) {
+	sessions := session.NewManager(10)
+	ws := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := sessions.Create(ws, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := envSliceToMapMust(buildPolicyEnv(policy.ResolvedEnvPolicy{}, nil, sess, nil))
+	second := envSliceToMapMust(buildPolicyEnv(policy.ResolvedEnvPolicy{}, nil, sess, nil))
+	if first["AGENTSH_SESSION_ID"] != sess.ID {
+		t.Fatalf("AGENTSH_SESSION_ID = %q, want %q", first["AGENTSH_SESSION_ID"], sess.ID)
+	}
+	if first["AGENTSH_IN_SESSION_TOKEN"] == "" {
+		t.Fatal("AGENTSH_IN_SESSION_TOKEN is empty")
+	}
+	if first["AGENTSH_IN_SESSION_TOKEN"] != second["AGENTSH_IN_SESSION_TOKEN"] {
+		t.Fatal("shim credential changed between environment builds")
+	}
+}
+
 func TestMergeEnv_StripsHostSecrets(t *testing.T) {
 	sessions := session.NewManager(10)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -246,8 +270,8 @@ func TestBuildPolicyEnv_BothProxiesSetIndependently(t *testing.T) {
 	}
 
 	// Set both proxies with different URLs
-	sess.SetProxy("http://127.0.0.1:8080", func() error { return nil })     // Network proxy
-	sess.SetLLMProxy("http://127.0.0.1:9090", func() error { return nil })  // LLM proxy
+	sess.SetProxy("http://127.0.0.1:8080", func() error { return nil })    // Network proxy
+	sess.SetLLMProxy("http://127.0.0.1:9090", func() error { return nil }) // LLM proxy
 
 	gotMap := envSliceToMapMust(buildPolicyEnv(policy.ResolvedEnvPolicy{}, nil, sess, nil))
 

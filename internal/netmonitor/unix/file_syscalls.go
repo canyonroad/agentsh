@@ -631,11 +631,23 @@ func fileSyscallAllowsEmptyPath(nr int32, flags uint32) bool {
 	case unix.SYS_READLINKAT:
 		return true // readlinkat supports an empty pathname without AT_EMPTY_PATH.
 	case unix.SYS_STATX, unix.SYS_NEWFSTATAT, unix.SYS_FACCESSAT2,
-		unix.SYS_FCHOWNAT, unix.SYS_LINKAT, unix.SYS_UTIMENSAT:
+		unix.SYS_FCHOWNAT, unix.SYS_FCHMODAT2, unix.SYS_LINKAT,
+		unix.SYS_UTIMENSAT:
 		return flags&unix.AT_EMPTY_PATH != 0
 	default:
 		return false
 	}
+}
+
+func isFdBoundFileOperation(pid int, nr int32, fileArgs FileArgs) bool {
+	if fileArgs.HasFdPath {
+		return true
+	}
+	if !fileSyscallAllowsEmptyPath(nr, fileArgs.Flags) {
+		return false
+	}
+	name, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
+	return err == nil && name == ""
 }
 
 func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {

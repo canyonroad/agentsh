@@ -1,6 +1,7 @@
 package session
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,7 @@ type Session struct {
 	currentSpanID     string // W3C trace context: parent span ID (16 hex chars)
 	currentTraceFlags string // W3C trace context: trace flags (2 hex chars, e.g. "01")
 	execMu            sync.Mutex
+	shimToken         string // per-session credential for shim recursion-guard verification
 
 	workspaceUnmount func() error
 
@@ -98,6 +100,27 @@ type Session struct {
 	// Injected into spawned processes bypassing policy filtering.
 	// Nil if no services declare inject.env.
 	serviceEnvVars map[string]string
+}
+
+// ShimToken returns a stable per-session credential for the shell shim's
+// recursion guard. It is generated lazily and never leaves the server except
+// in the environment of processes spawned for this session.
+func (s *Session) ShimToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shimToken == "" {
+		s.shimToken = strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
+	}
+	return s.shimToken
+}
+
+// VerifyShimToken checks a shim credential without leaking comparison timing.
+func (s *Session) VerifyShimToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	expected := s.ShimToken()
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
 // SetPolicyEngine stores the session-specific policy engine with expanded variables.

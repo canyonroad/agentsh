@@ -315,7 +315,7 @@ func setupWrapInterception(ctx context.Context, c client.CLIClient, sessID strin
 	return platformSetupWrap(ctx, wrapResp, sessID, agentPath, agentArgs, cfg)
 }
 
-func buildWrapEnv(base []string, sessionID string, serverAddr string, bypassShellShim bool) []string {
+func buildWrapEnv(base []string, sessionID string, serverAddr string, bypassShellShim bool, shimToken ...string) []string {
 	env := make([]string, 0, len(base)+3)
 	for _, e := range base {
 		key, _, found := strings.Cut(e, "=")
@@ -330,6 +330,8 @@ func buildWrapEnv(base []string, sessionID string, serverAddr string, bypassShel
 			continue
 		case strings.EqualFold(key, "AGENTSH_IN_SESSION"):
 			continue
+		case strings.EqualFold(key, "AGENTSH_IN_SESSION_TOKEN"):
+			continue
 		default:
 			env = append(env, e)
 		}
@@ -340,6 +342,9 @@ func buildWrapEnv(base []string, sessionID string, serverAddr string, bypassShel
 	)
 	if bypassShellShim {
 		env = append(env, "AGENTSH_IN_SESSION=1")
+		if len(shimToken) > 0 && strings.TrimSpace(shimToken[0]) != "" {
+			env = append(env, "AGENTSH_IN_SESSION_TOKEN="+strings.TrimSpace(shimToken[0]))
+		}
 	}
 	return env
 }

@@ -5,8 +5,11 @@ package shim_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,6 +142,26 @@ func TestShellShim_UsesPATHWhenAgentshBinUnset(t *testing.T) {
 	}
 }
 
+func shimCredentialServer(t *testing.T, sessionID, token string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/sessions/"+sessionID+"/shim-verify" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Token != token {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
 	repoRoot := repoRootOrSkip(t)
 	tmp := t.TempDir()
@@ -158,9 +181,13 @@ func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
 		t.Fatalf("write sh.real: %v", err)
 	}
 
+	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-lc", "echo hi")
 	cmd.Env = append(os.Environ(),
 		"AGENTSH_IN_SESSION=1",
+		"AGENTSH_SESSION_ID=sess-recursion",
+		"AGENTSH_IN_SESSION_TOKEN=secret",
+		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
 	)
 	out, err := cmd.CombinedOutput()
@@ -174,9 +201,8 @@ func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
 
 func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 	// Test that when AGENTSH_IN_SESSION=1 and .real doesn't exist,
-	// the shim falls back to looking up the shell in PATH.
-	// The marker is only honoured when a filter is inherited, so inherit one.
-	installAllowAllSeccompFilter(t)
+	// the shim falls back to looking up the shell in PATH. The credential, not
+	// the presence of an arbitrary seccomp filter, authorizes the shortcut.
 	repoRoot := repoRootOrSkip(t)
 	tmp := t.TempDir()
 
@@ -192,9 +218,13 @@ func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 
 	// Note: NOT creating sh.real - testing PATH fallback
 
+	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-c", "echo PATH_FALLBACK_OK")
 	cmd.Env = append(os.Environ(),
 		"AGENTSH_IN_SESSION=1",
+		"AGENTSH_SESSION_ID=sess-recursion",
+		"AGENTSH_IN_SESSION_TOKEN=secret",
+		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
 		"AGENTSH_SHIM_DEBUG=1",
 		// PATH includes /bin and /usr/bin where real sh exists
@@ -206,9 +236,8 @@ func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 	if !strings.Contains(string(out), "PATH_FALLBACK_OK") {
 		t.Fatalf("expected PATH fallback to work, got %q", string(out))
 	}
-	// The marker must be honoured here because a filter is inherited.
-	if !strings.Contains(string(out), "inherited filter confirmed") {
-		t.Fatalf("expected the inherited filter to earn the marker, got %q", string(out))
+	if !strings.Contains(string(out), "session credential verified") {
+		t.Fatalf("expected the session credential to authorize the shortcut, got %q", string(out))
 	}
 }
 

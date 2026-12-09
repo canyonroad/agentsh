@@ -329,11 +329,36 @@ func TestBuildWrapEnv_IncludesInSessionWhenBypassEnabled(t *testing.T) {
 	assert.True(t, envMap["AGENTSH_IN_SESSION=1"])
 }
 
+func TestBuildWrapEnv_IncludesShimTokenWhenBypassEnabled(t *testing.T) {
+	env := buildWrapEnv([]string{
+		"PATH=/usr/bin",
+		"AGENTSH_IN_SESSION_TOKEN=stale",
+	}, "sess-123", "http://127.0.0.1:18080", true, "fresh-token")
+	envMap := make(map[string]int)
+	for _, e := range env {
+		envMap[e]++
+	}
+	assert.Equal(t, 1, envMap["AGENTSH_IN_SESSION_TOKEN=fresh-token"])
+	assert.Equal(t, 0, envMap["AGENTSH_IN_SESSION_TOKEN=stale"])
+}
+
 func TestBuildWrapEnv_OmitsInSessionWhenBypassDisabled(t *testing.T) {
 	env := buildWrapEnv([]string{"PATH=/usr/bin"}, "sess-123", "http://127.0.0.1:18080", false)
 	for _, e := range env {
 		if e == "AGENTSH_IN_SESSION=1" {
 			t.Fatal("did not expect AGENTSH_IN_SESSION when bypass is disabled")
+		}
+	}
+}
+
+func TestBuildWrapEnv_OmitsShimTokenWhenBypassDisabled(t *testing.T) {
+	env := buildWrapEnv([]string{
+		"PATH=/usr/bin",
+		"AGENTSH_IN_SESSION_TOKEN=stale",
+	}, "sess-123", "http://127.0.0.1:18080", false, "fresh-token")
+	for _, e := range env {
+		if e == "AGENTSH_IN_SESSION_TOKEN=fresh-token" || e == "AGENTSH_IN_SESSION_TOKEN=stale" {
+			t.Fatalf("did not expect shim token when bypass is disabled: %q", e)
 		}
 	}
 }

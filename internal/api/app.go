@@ -333,6 +333,7 @@ func (a *App) Router() http.Handler {
 		r.Get("/sessions/{id}/output/{cmdID}", a.getOutputChunk)
 		r.Post("/sessions/{id}/kill/{cmdID}", a.killCommand)
 		r.Post("/sessions/{id}/wrap-init", a.wrapInit)
+		r.Post("/sessions/{id}/shim-verify", a.verifyShimSession)
 		r.Put("/sessions/{id}/trace-context", a.setTraceContext)
 
 		r.Get("/events/search", a.searchEvents)
@@ -389,20 +390,28 @@ func (a *App) authMiddleware(next http.Handler) http.Handler {
 }
 
 func (a *App) authMiddlewareProtected(next http.Handler) http.Handler {
-	authType := strings.ToLower(a.cfg.Auth.Type)
-
-	switch authType {
+	var protected http.Handler
+	switch strings.ToLower(a.cfg.Auth.Type) {
 	case "api_key":
-		return a.apiKeyAuthHandler(next)
+		protected = a.apiKeyAuthHandler(next)
 	case "oidc":
-		return a.oidcAuthHandler(next)
+		protected = a.oidcAuthHandler(next)
 	case "hybrid":
-		return a.hybridAuthHandler(next)
+		protected = a.hybridAuthHandler(next)
 	default:
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protected = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unsupported auth type"})
 		})
 	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The shim credential endpoint authenticates its own per-session token.
+		if r.Method == http.MethodPost && isShimVerifyPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		protected.ServeHTTP(w, r)
+	})
 }
 
 // apiKeyAuthHandler handles API key authentication.

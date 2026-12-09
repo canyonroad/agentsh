@@ -571,6 +571,8 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 	}
 
 	operation := syscallToOperation(args.Nr, fileArgs.Flags)
+	raceFree := h.strictMutations && !isReadOnlyFileOp(args.Nr, fileArgs.Flags) &&
+		isFdBoundFileOperation(pid, args.Nr, fileArgs)
 
 	frequest := FileRequest{
 		PID:             pid,
@@ -582,6 +584,7 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		Flags:           fileArgs.Flags,
 		Mode:            fileArgs.Mode,
 		SessionID:       sessID,
+		RaceFree:        raceFree,
 	}
 
 	result, ev := h.HandleContext(goCtx, frequest)
@@ -733,11 +736,14 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 	}
 
 	operation := syscallToOperation(args.Nr, fileArgs.Flags)
+	raceFree := h.strictMutations && !isReadOnlyFileOp(args.Nr, fileArgs.Flags) &&
+		isFdBoundFileOperation(pid, args.Nr, fileArgs)
 
 	frequest := FileRequest{
 		PID: pid, Syscall: args.Nr, Path: path, Path2: path2,
 		Operation: operation, Flags: fileArgs.Flags, Mode: fileArgs.Mode, SessionID: sessID,
 		SymlinkSnapshot: symlinkSnapshot,
+		RaceFree:        raceFree,
 	}
 
 	// For non-emulated syscalls (CONTINUE path), do first ID validation
