@@ -401,6 +401,11 @@ func (t *Tracer) extractFileArgs(tid int, nr int, args [6]uint64) (path, path2 s
 
 	case unix.SYS_UTIMENSAT:
 		dirfd := int(int32(args[0]))
+		if args[1] == 0 {
+			// futimens(fd, times) reaches the kernel as utimensat(fd, NULL, ...).
+			path, err = resolveDirFD(tid, dirfd)
+			return path, "", 0, err
+		}
 		rawPath, err := t.readString(tid, args[1], 4096)
 		if err != nil {
 			return "", "", 0, err

@@ -460,6 +460,15 @@ func resolveFileArgsPath(pid int, fileArgs FileArgs) (string, error) {
 	return os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, fileArgs.FdPath))
 }
 
+func isKernelPseudoPath(path string) bool {
+	for _, prefix := range []string{"pipe:[", "socket:[", "anon_inode:["} {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveTraceeSymlink follows symlinks in the tracee's filesystem view, so a
 // rule matches the inode the kernel actually touches. A path that does not
 // exist yet resolves through its parent, keeping the basename.
@@ -509,9 +518,21 @@ func resolveTraceeSymlink(pid int, path string, followLeaf bool) (string, error)
 			if links > 40 {
 				return "", unix.ELOOP
 			}
-			target, err := os.Readlink(filepath.Join(root, next))
+			procPath := filepath.Join(root, next)
+			target, err := os.Readlink(procPath)
 			if err != nil {
 				return "", err
+			}
+			// Magic links for pipes and sockets have non-filesystem targets.
+			// Surface the pseudo-path so the file handler can allow it instead
+			// of treating it as a missing path under /proc/<pid>/fd.
+			if isKernelPseudoPath(target) {
+				if targetInfo, statErr := os.Stat(procPath); statErr == nil {
+					mode := targetInfo.Mode()
+					if mode&os.ModeSocket != 0 || mode&os.ModeNamedPipe != 0 {
+						return target, nil
+					}
+				}
 			}
 			// shortcut: deny dangling leaves; resolve intended targets if symlink creates must be supported.
 			if len(pending) == 0 {

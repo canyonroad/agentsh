@@ -516,6 +516,109 @@ func TestSymlinkEscapeDeny_CreateRequiresResolvedParentAndLeaf(t *testing.T) {
 	}
 }
 
+func TestSymlinkEscapeDeny_MutationCallbacksStayInsideRoot(t *testing.T) {
+	fs, root, outside := newSymlinkEscapeTestFS(t)
+	outsideVictim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(outsideVictim, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(outside, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "inside"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	assertDenied := func(name string, got int) {
+		t.Helper()
+		if got != -fuse.EACCES {
+			t.Fatalf("%s = %d, want EACCES", name, got)
+		}
+	}
+	assertDenied("Unlink", fs.Unlink("/escape/victim"))
+	assertDenied("Mkdir", fs.Mkdir("/escape/newdir", 0o755))
+	assertDenied("Rmdir", fs.Rmdir("/escape/sub"))
+	assertDenied("Truncate", fs.Truncate("/escape/victim", 0, 0))
+	assertDenied("Chmod", fs.Chmod("/escape/victim", 0o600))
+	assertDenied("Utimens", fs.Utimens("/escape/victim", []fuse.Timespec{{Sec: 1, Nsec: 0}, {Sec: 1, Nsec: 0}}))
+	assertDenied("Rename source", fs.Rename("/escape/victim", "/renamed"))
+	assertDenied("Rename destination", fs.Rename("/inside", "/escape/moved"))
+	assertDenied("Link source", fs.Link("/escape/victim", "/hard"))
+	assertDenied("Link destination", fs.Link("/inside", "/escape/hard"))
+
+	if got, err := os.ReadFile(outsideVictim); err != nil || string(got) != "safe" {
+		t.Fatalf("outside file changed: %q, %v", got, err)
+	}
+	for _, path := range []string{
+		filepath.Join(outside, "newdir"),
+		filepath.Join(outside, "moved"),
+		filepath.Join(outside, "hard"),
+		filepath.Join(root, "renamed"),
+		filepath.Join(root, "hard"),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected filesystem change at %s: %v", path, err)
+		}
+	}
+}
+
+func TestFuse_LinkChecksSourcePolicy(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(root, "secret")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:   root,
+		PolicyEngine: pathPolicy{secret: platform.DecisionDeny},
+	}})
+
+	if got := fs.Link("/secret", "/public"); got != -fuse.EACCES {
+		t.Fatalf("Link with denied source = %d, want EACCES", got)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "public")); !os.IsNotExist(err) {
+		t.Fatalf("hardlink to denied source was created: %v", err)
+	}
+}
+
+func TestFuse_UtimensChecksPolicy(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "secret")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath:   root,
+		PolicyEngine: pathPolicy{target: platform.DecisionDeny},
+	}})
+
+	if got := fs.Utimens("/secret", []fuse.Timespec{{Sec: 1, Nsec: 0}, {Sec: 1, Nsec: 0}}); got != -fuse.EACCES {
+		t.Fatalf("Utimens with denied policy = %d, want EACCES", got)
+	}
+	after, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("mtime changed from %v to %v despite denial", before.ModTime(), after.ModTime())
+	}
+}
+
 func TestEscapesRealRoot_RejectsUnresolvedRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "missing")
 	fs := newFuseFS(Config{FSConfig: platform.FSConfig{SourcePath: root}})

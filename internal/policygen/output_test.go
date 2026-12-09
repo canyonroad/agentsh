@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	policyloader "github.com/agentsh/agentsh/internal/policy"
 )
 
 func TestFormatYAML_Header(t *testing.T) {
@@ -168,8 +170,39 @@ func TestFormatYAML_CommandRules(t *testing.T) {
 	if !strings.Contains(yaml, "# RISKY:") {
 		t.Error("missing risky indicator")
 	}
-	if !strings.Contains(yaml, `args_pattern: "^https://.*$"`) {
-		t.Error("missing args_pattern for risky command")
+	if !strings.Contains(yaml, `args_patterns: ["^https://.*$"]`) {
+		t.Error("missing args_patterns for risky command")
+	}
+}
+
+func TestFormatYAML_CommandRulesRoundTripThroughPolicyLoader(t *testing.T) {
+	generated := &GeneratedPolicy{
+		SessionID:   "abc123",
+		GeneratedAt: time.Now(),
+		CommandRules: []CommandRuleGen{
+			{
+				GeneratedRule: GeneratedRule{
+					Name:       "curl-downloads",
+					Provenance: Provenance{EventCount: 5},
+				},
+				Commands:    []string{"curl"},
+				ArgsPattern: `^https://.*$`,
+				Decision:    "allow",
+			},
+		},
+	}
+
+	yaml := FormatYAML(generated, "round-trip")
+	parsed, err := policyloader.LoadFromBytes([]byte(yaml))
+	if err != nil {
+		t.Fatalf("generated policy does not load: %v\n%s", err, yaml)
+	}
+	if len(parsed.CommandRules) != 1 {
+		t.Fatalf("loaded %d command rules, want 1", len(parsed.CommandRules))
+	}
+	patterns := parsed.CommandRules[0].ArgsPatterns
+	if len(patterns) != 1 || patterns[0] != "^https://.*$" {
+		t.Fatalf("args_patterns = %#v, want [\"^https://.*$\"]", patterns)
 	}
 }
 

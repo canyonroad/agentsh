@@ -178,6 +178,26 @@ func TestFilePathArgIndexTruncateMknodat(t *testing.T) {
 	}
 }
 
+func TestExtractFileArgs_FutimensNullPathUsesFD(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "futimens")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	tr := &Tracer{}
+	args := [6]uint64{uint64(file.Fd()), 0, 0, 0, 0, 0}
+	path, path2, _, err := tr.extractFileArgs(os.Getpid(), unix.SYS_UTIMENSAT, args)
+	if err != nil {
+		t.Fatalf("extractFileArgs with NULL pathname: %v", err)
+	}
+	if path2 != "" {
+		t.Fatalf("path2 = %q, want empty", path2)
+	}
+	if path != file.Name() {
+		t.Fatalf("path = %q, want fd target %q", path, file.Name())
+	}
+}
+
 func TestResolvePath_SymlinkThenDotDotUsesKernelOrder(t *testing.T) {
 	dir := t.TempDir()
 	allowed := filepath.Join(dir, "allowed")
