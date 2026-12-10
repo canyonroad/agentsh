@@ -27,7 +27,7 @@ command_rules:
   - name: curl-downloads
     description: Network downloads
     commands: ["curl"]
-    args_pattern: "^https://.*$"
+    args_patterns: ["^https://.*$"]
     decision: allow
   # --- Blocked operations (uncomment to allow) ---
   # BLOCKED: rm -rf blocked for safety

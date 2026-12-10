@@ -4,6 +4,7 @@ package unix
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1112,6 +1113,43 @@ func TestMutationVariantNotifyRules(t *testing.T) {
 	} {
 		assert.True(t, recorder.hasUnconditional(nr), "%s missing notify rule", fileSyscallName(int32(nr)))
 	}
+}
+
+func TestResolveFileSymlinks_PseudoFDTargets(t *testing.T) {
+	pipeR, pipeW, err := os.Pipe()
+	require.NoError(t, err)
+	defer pipeR.Close()
+	defer pipeW.Close()
+	pipePath := filepath.Join(string(filepath.Separator), "proc", "self", "fd", fmt.Sprint(pipeR.Fd()))
+	resolved, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT, FileArgs{PathPtr: pathToPtr(t, pipePath)}, pipePath, "")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(resolved, "pipe:["), "pipe target = %q", resolved)
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	socketPath := filepath.Join(string(filepath.Separator), "proc", "self", "fd", fmt.Sprint(fds[0]))
+	resolved, _, _, err = resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT, FileArgs{PathPtr: pathToPtr(t, socketPath)}, socketPath, "")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(resolved, "socket:["), "socket target = %q", resolved)
+}
+
+func TestResolveFileSymlinks_SymbolicLinkToUnixSocketStaysPath(t *testing.T) {
+	socketDir := t.TempDir()
+	linkDir := t.TempDir()
+	socketPath := filepath.Join(socketDir, "daemon.sock")
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	defer listener.Close()
+	target, err := filepath.Rel(linkDir, socketPath)
+	require.NoError(t, err)
+	link := filepath.Join(linkDir, "socket-link")
+	require.NoError(t, os.Symlink(target, link))
+
+	resolved, _, _, err := resolveFileSymlinks(os.Getpid(), unix.SYS_OPENAT, FileArgs{PathPtr: pathToPtr(t, link)}, link, "")
+	require.NoError(t, err)
+	assert.Equal(t, socketPath, resolved)
 }
 
 func TestIsFdBoundFileOperation(t *testing.T) {

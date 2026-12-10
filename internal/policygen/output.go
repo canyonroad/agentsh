@@ -249,7 +249,7 @@ func writeCommandRule(b *strings.Builder, rule CommandRuleGen, commented bool) {
 	}
 	b.WriteString(fmt.Sprintf("%s   commands: %s\n", prefix, formatStringList(rule.Commands)))
 	if rule.ArgsPattern != "" {
-		b.WriteString(fmt.Sprintf("%s   args_pattern: \"%s\"\n", prefix, rule.ArgsPattern))
+		b.WriteString(fmt.Sprintf("%s   args_patterns: [%q]\n", prefix, rule.ArgsPattern))
 	}
 	b.WriteString(fmt.Sprintf("%s   decision: %s\n", prefix, rule.Decision))
 }

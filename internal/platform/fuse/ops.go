@@ -54,6 +54,22 @@ func (f *fuseFS) escapesRealRoot(path string, mustExist bool) bool {
 	return err != nil || !pathutil.IsRealPathUnder(resolved, root)
 }
 
+// escapesRealRootEntry checks containment for operations that act on a
+// directory entry rather than its target. The parent must resolve inside the
+// root; the leaf itself may be a symlink.
+func (f *fuseFS) escapesRealRootEntry(path string) bool {
+	root, err := filepath.EvalSymlinks(f.realRoot)
+	if err != nil {
+		return true
+	}
+	parent, leaf := filepath.Split(path)
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return true
+	}
+	return !pathutil.IsRealPathUnder(filepath.Join(resolvedParent, leaf), root)
+}
+
 // checkPolicy checks the policy for a file operation.
 // Uses the source path (not mount point) for policy evaluation because
 // policy rules reference ${PROJECT_ROOT} which resolves to the workspace source path.
@@ -345,6 +361,10 @@ func (f *fuseFS) Release(path string, fh uint64) int {
 func (f *fuseFS) Unlink(path string) int {
 	virtPath := f.virtPath(path)
 	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRootEntry(realPath) {
+		f.emitEvent("file_delete", virtPath, platform.FileOpDelete, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpDelete)
 
@@ -367,6 +387,11 @@ func (f *fuseFS) Unlink(path string) int {
 
 func (f *fuseFS) Mkdir(path string, mode uint32) int {
 	virtPath := f.virtPath(path)
+	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRootEntry(realPath) {
+		f.emitEvent("dir_create", virtPath, platform.FileOpCreate, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
@@ -375,7 +400,6 @@ func (f *fuseFS) Mkdir(path string, mode uint32) int {
 	}
 	f.emitEvent("dir_create", virtPath, platform.FileOpCreate, decision, false, approvalID)
 
-	realPath := f.realPath(path)
 	if err := os.Mkdir(realPath, os.FileMode(mode)); err != nil {
 		return toErrno(err)
 	}
@@ -384,6 +408,11 @@ func (f *fuseFS) Mkdir(path string, mode uint32) int {
 
 func (f *fuseFS) Rmdir(path string) int {
 	virtPath := f.virtPath(path)
+	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRootEntry(realPath) {
+		f.emitEvent("dir_delete", virtPath, platform.FileOpDelete, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpDelete)
 	if decision == platform.DecisionDeny {
@@ -392,7 +421,6 @@ func (f *fuseFS) Rmdir(path string) int {
 	}
 	f.emitEvent("dir_delete", virtPath, platform.FileOpDelete, decision, false, approvalID)
 
-	realPath := f.realPath(path)
 	if err := os.Remove(realPath); err != nil {
 		return toErrno(err)
 	}
@@ -402,6 +430,19 @@ func (f *fuseFS) Rmdir(path string) int {
 func (f *fuseFS) Rename(oldpath string, newpath string) int {
 	virtOldPath := f.virtPath(oldpath)
 	virtNewPath := f.virtPath(newpath)
+	realOldPath := f.realPath(oldpath)
+	realNewPath := f.realPath(newpath)
+
+	if f.cfg.SymlinkEscapeDeny {
+		if f.escapesRealRootEntry(realOldPath) {
+			f.emitEvent("file_rename", virtOldPath, platform.FileOpRename, platform.DecisionDeny, true)
+			return -fuse.EACCES
+		}
+		if f.escapesRealRootEntry(realNewPath) {
+			f.emitEvent("file_rename", virtNewPath, platform.FileOpRename, platform.DecisionDeny, true)
+			return -fuse.EACCES
+		}
+	}
 
 	// Both ends are evaluated before any approval is requested, so a rename
 	// into a denied destination does not consume a human approval first.
@@ -410,8 +451,8 @@ func (f *fuseFS) Rename(oldpath string, newpath string) int {
 	if f.cfg.PolicyEngine == nil {
 		decOld, decNew = platform.DecisionAllow, platform.DecisionAllow
 	} else {
-		decOld = f.cfg.PolicyEngine.CheckFile(f.realPath(oldpath), platform.FileOpRename)
-		decNew = f.cfg.PolicyEngine.CheckFile(f.realPath(newpath), platform.FileOpRename)
+		decOld = f.cfg.PolicyEngine.CheckFile(realOldPath, platform.FileOpRename)
+		decNew = f.cfg.PolicyEngine.CheckFile(realNewPath, platform.FileOpRename)
 	}
 	if decOld == platform.DecisionDeny {
 		f.emitEvent("file_rename", virtOldPath, platform.FileOpRename, decOld, true)
@@ -437,8 +478,6 @@ func (f *fuseFS) Rename(oldpath string, newpath string) int {
 	}
 	f.emitEvent("file_rename", virtOldPath, platform.FileOpRename, decision, false, approvalID)
 
-	realOldPath := f.realPath(oldpath)
-	realNewPath := f.realPath(newpath)
 	if err := os.Rename(realOldPath, realNewPath); err != nil {
 		return toErrno(err)
 	}
@@ -447,6 +486,11 @@ func (f *fuseFS) Rename(oldpath string, newpath string) int {
 
 func (f *fuseFS) Chmod(path string, mode uint32) int {
 	virtPath := f.virtPath(path)
+	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(realPath, true) {
+		f.emitEvent("file_chmod", virtPath, platform.FileOpWrite, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
@@ -455,7 +499,6 @@ func (f *fuseFS) Chmod(path string, mode uint32) int {
 	}
 	f.emitEvent("file_chmod", virtPath, platform.FileOpWrite, decision, false, approvalID)
 
-	realPath := f.realPath(path)
 	if err := os.Chmod(realPath, os.FileMode(mode)); err != nil {
 		return toErrno(err)
 	}
@@ -511,16 +554,34 @@ func (f *fuseFS) Readlink(path string) (int, string) {
 
 func (f *fuseFS) Link(oldpath string, newpath string) int {
 	virtPath := f.virtPath(newpath)
+	realOldPath := f.realPath(oldpath)
+	realNewPath := f.realPath(newpath)
+	if f.cfg.SymlinkEscapeDeny {
+		if f.escapesRealRootEntry(realOldPath) {
+			f.emitEvent("link_create", f.virtPath(oldpath), platform.FileOpRead, platform.DecisionDeny, true)
+			return -fuse.EACCES
+		}
+		if f.escapesRealRootEntry(realNewPath) {
+			f.emitEvent("link_create", virtPath, platform.FileOpCreate, platform.DecisionDeny, true)
+			return -fuse.EACCES
+		}
+	}
 
 	decision, approvalID := f.checkPolicy(newpath, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("link_create", virtPath, platform.FileOpCreate, decision, true, approvalID)
 		return -fuse.EACCES
 	}
+	sourceDecision, sourceApprovalID := f.checkPolicy(oldpath, platform.FileOpRead)
+	if sourceDecision == platform.DecisionDeny {
+		f.emitEvent("link_create", f.virtPath(oldpath), platform.FileOpRead, sourceDecision, true, sourceApprovalID)
+		return -fuse.EACCES
+	}
+	if approvalID == "" {
+		approvalID = sourceApprovalID
+	}
 	f.emitEvent("link_create", virtPath, platform.FileOpCreate, decision, false, approvalID)
 
-	realOldPath := f.realPath(oldpath)
-	realNewPath := f.realPath(newpath)
 	if err := os.Link(realOldPath, realNewPath); err != nil {
 		return toErrno(err)
 	}
@@ -529,6 +590,11 @@ func (f *fuseFS) Link(oldpath string, newpath string) int {
 
 func (f *fuseFS) Truncate(path string, size int64, fh uint64) int {
 	virtPath := f.virtPath(path)
+	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(realPath, true) {
+		f.emitEvent("file_truncate", virtPath, platform.FileOpWrite, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
 
 	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
@@ -537,7 +603,6 @@ func (f *fuseFS) Truncate(path string, size int64, fh uint64) int {
 	}
 	f.emitEvent("file_truncate", virtPath, platform.FileOpWrite, decision, false, approvalID)
 
-	realPath := f.realPath(path)
 	if err := os.Truncate(realPath, size); err != nil {
 		return toErrno(err)
 	}
@@ -545,10 +610,22 @@ func (f *fuseFS) Truncate(path string, size int64, fh uint64) int {
 }
 
 func (f *fuseFS) Utimens(path string, tmsp []fuse.Timespec) int {
-	realPath := f.realPath(path)
 	if len(tmsp) < 2 {
 		return -fuse.EINVAL
 	}
+	virtPath := f.virtPath(path)
+	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(realPath, true) {
+		f.emitEvent("file_utimens", virtPath, platform.FileOpWrite, platform.DecisionDeny, true)
+		return -fuse.EACCES
+	}
+
+	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
+	if decision == platform.DecisionDeny {
+		f.emitEvent("file_utimens", virtPath, platform.FileOpWrite, decision, true, approvalID)
+		return -fuse.EACCES
+	}
+	f.emitEvent("file_utimens", virtPath, platform.FileOpWrite, decision, false, approvalID)
 
 	atime := timespecToTime(tmsp[0])
 	mtime := timespecToTime(tmsp[1])
