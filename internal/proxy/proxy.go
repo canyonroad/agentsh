@@ -508,6 +508,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				body, err := readBodyLimited(resp.Body)
 				if err != nil {
 					p.logger.Error("read response body", "error", err, "request_id", requestID)
+					// Record the refusal before answering 502: the client never
+					// sees this response, so nothing downstream would audit it
+					// or charge its tokens.
+					p.logRejectedResponse(requestID, sessionID, resp, startTime)
 					// Returning the error makes ReverseProxy answer 502 instead
 					// of forwarding a truncated body.
 					return err
@@ -624,6 +628,18 @@ func (p *Proxy) logResponse(requestID, sessionID string, dialect Dialect, resp *
 	}
 
 	p.logResponseDirect(requestID, sessionID, dialect, resp, respBody, startTime)
+}
+
+// logRejectedResponse audits a response the proxy refused to buffer and
+// answered with 502 instead. Without it an over-cap reply leaves no response
+// event and no token charge, so a provider could send huge bodies and never
+// consume the TPM budget. The body is not stored: it was never read.
+func (p *Proxy) logRejectedResponse(requestID, sessionID string, resp *http.Response, startTime time.Time) {
+	rejected := &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Header:     resp.Header,
+	}
+	p.logResponseWithUsage(requestID, sessionID, rejected, nil, startTime, Usage{})
 }
 
 // logResponseDirect extracts usage and logs a fully buffered response.
