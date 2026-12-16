@@ -78,7 +78,7 @@ func ReadShimConf(root string) (ShimConf, error) {
 	}
 	if v, ok := conf.Raw["verify_socket"]; ok {
 		v = strings.TrimSpace(v)
-		if v != "" && !filepath.IsAbs(v) {
+		if v != "" && !strings.HasPrefix(v, "/") {
 			return conf, fmt.Errorf("shim.conf: invalid verify_socket value %q (expected an absolute Unix socket path)", v)
 		}
 		conf.VerifySocket = v
