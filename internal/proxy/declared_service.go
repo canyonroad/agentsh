@@ -134,6 +134,9 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 		return
 	}
 
+	budget := p.bodyBudget.begin()
+	defer budget.releaseAll()
+
 	// Resolve sessionID up front so it is available to the approvals
 	// request if the decision turns out to be `approve`. The same value
 	// is reused later when constructing RequestContext for hook dispatch.
@@ -299,11 +302,15 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 	// audit BodySize/BodyHash integrity stamp.
 	var storedBody []byte
 	if r.Body != nil {
-		b, err := readBodyLimited(r.Body)
+		b, err := budget.readLimited(r.Body)
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errBodyTooLarge) {
 				status = http.StatusRequestEntityTooLarge
+			}
+			if errors.Is(err, errBufferBudgetExceeded) {
+				status = http.StatusTooManyRequests
+				w.Header().Set("Retry-After", "1")
 			}
 			http.Error(w, "read request body: "+err.Error(), status)
 			return
@@ -420,9 +427,17 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 	//     ContentLength themselves is brittle and fails silently.
 	var forwardedBody []byte
 	if r.Body != nil && r.Body != http.NoBody {
-		b, err := io.ReadAll(r.Body)
+		b, err := budget.readLimited(r.Body)
 		if err != nil {
-			http.Error(w, "re-read request body: "+err.Error(), http.StatusBadGateway)
+			status := http.StatusBadGateway
+			if errors.Is(err, errBodyTooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			if errors.Is(err, errBufferBudgetExceeded) {
+				status = http.StatusTooManyRequests
+				w.Header().Set("Retry-After", "1")
+			}
+			http.Error(w, "re-read request body: "+err.Error(), status)
 			return
 		}
 		forwardedBody = b
@@ -461,7 +476,7 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 	// by real API responses (not model streams), so buffering is
 	// acceptable. Spec §6 explicitly requires the body be logged,
 	// which rules out pass-through streaming in v1.
-	respBody, readErr := readBodyLimited(resp.Body)
+	respBody, readErr := budget.readLimited(resp.Body)
 	if readErr != nil {
 		http.Error(w, "read upstream response: "+readErr.Error(), http.StatusBadGateway)
 		return
@@ -479,9 +494,11 @@ func (p *Proxy) serveDeclaredService(w http.ResponseWriter, r *http.Request, raw
 		}
 		// Re-read body in case a hook replaced it.
 		if resp.Body != nil {
-			hookBody, rErr := io.ReadAll(resp.Body)
+			hookBody, rErr := budget.readLimited(resp.Body)
 			if rErr == nil {
 				respBody = hookBody
+			} else {
+				p.logger.Warn("post-hook response body not buffered", "error", rErr, "request_id", requestID)
 			}
 		}
 	}

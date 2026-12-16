@@ -91,6 +91,9 @@ type Proxy struct {
 	rateLimiter *mcpinspect.RateLimiterRegistry
 	// llmRateLimiter enforces RPM and TPM limits on LLM API calls.
 	llmRateLimiter *LLMRateLimiter
+	// bodyBudget bounds aggregate buffered body memory across in-flight LLM
+	// and declared-service requests, independent of TPM.
+	bodyBudget *bodyBudget
 	// hookRegistry dispatches pre/post hooks for credential
 	// substitution, leak detection, and other per-request extensions.
 	hookRegistry *Registry
@@ -176,6 +179,7 @@ func New(cfg Config, storagePath string, logger *slog.Logger) (*Proxy, error) {
 		policy:          newPolicyEvaluator(cfg.MCP),
 		rateLimiter:     newRateLimiter(cfg.MCP),
 		llmRateLimiter:  llmRL,
+		bodyBudget:      newBodyBudget(maxAggregateBufferedBytes),
 		hookRegistry:    NewRegistry(),
 	}, nil
 }
@@ -392,14 +396,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	)
 
 	// Read and process request body
+	budget := p.bodyBudget.begin()
+	defer budget.releaseAll()
+
 	var reqBody []byte
 	var dlpResult *DLPResult
 	if r.Body != nil {
-		body, err := readBodyLimited(r.Body)
+		body, err := budget.readLimited(r.Body)
 		if err != nil {
 			p.logger.Error("read request body", "error", err, "request_id", requestID)
 			if errors.Is(err, errBodyTooLarge) {
 				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
+			if errors.Is(err, errBufferBudgetExceeded) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
 				return
 			}
 			http.Error(w, "failed to read request body", http.StatusInternalServerError)
@@ -444,11 +456,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Update reqBody to reflect any substitution by hooks.
 		if r.Body != nil {
-			hookBody, readErr := io.ReadAll(r.Body)
-			if readErr == nil {
+			hookBody, readErr := budget.readLimited(r.Body)
+			switch {
+			case readErr == nil:
 				reqBody = hookBody
 				r.Body = io.NopCloser(bytes.NewReader(reqBody))
 				r.ContentLength = int64(len(reqBody))
+			case errors.Is(readErr, errBodyTooLarge):
+				http.Error(w, readErr.Error(), http.StatusRequestEntityTooLarge)
+				return
+			case errors.Is(readErr, errBufferBudgetExceeded):
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, readErr.Error(), http.StatusTooManyRequests)
+				return
 			}
 		}
 	}
@@ -505,7 +525,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Read body for both logging and MCP interception.
 			var respBody []byte
 			if resp.Body != nil {
-				body, err := readBodyLimited(resp.Body)
+				body, err := budget.readLimited(resp.Body)
 				if err != nil {
 					p.logger.Error("read response body", "error", err, "request_id", requestID)
 					// Record the refusal before answering 502: the client never
@@ -529,11 +549,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				// Re-read body in case a hook replaced it.
 				if resp.Body != nil {
-					hookBody, readErr := io.ReadAll(resp.Body)
+					hookBody, readErr := budget.readLimited(resp.Body)
 					if readErr == nil {
 						respBody = hookBody
 						resp.Body = io.NopCloser(bytes.NewReader(respBody))
 						resp.ContentLength = int64(len(respBody))
+					} else {
+						p.logger.Warn("post-hook response body not buffered", "error", readErr, "request_id", requestID)
 					}
 				}
 			}
