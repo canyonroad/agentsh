@@ -32,11 +32,12 @@ type fuseFS struct {
 
 // openFile tracks an open file handle.
 type openFile struct {
-	realPath string
-	virtPath string
-	fusePath string // raw FUSE path (for policy evaluation via source path)
-	flags    int
-	file     *os.File
+	realPath   string
+	virtPath   string
+	fusePath   string // raw FUSE path (for policy evaluation via source path)
+	policyPath string // resolved real path policy was evaluated on at open/create
+	flags      int
+	file       *os.File
 }
 
 func newFuseFS(cfg Config) *fuseFS {
