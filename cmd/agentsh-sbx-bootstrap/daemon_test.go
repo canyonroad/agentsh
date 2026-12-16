@@ -50,6 +50,9 @@ func TestWaitForSocket_TimesOut(t *testing.T) {
 }
 
 func TestWaitForSocket_NonExistError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows maps PATH_NOT_FOUND under a file component to ErrNotExist")
+	}
 	// A path under a path component that is a regular file (not a directory)
 	// makes os.Stat return ENOTDIR, not ENOENT — exercises the new
 	// non-ErrNotExist branch.
