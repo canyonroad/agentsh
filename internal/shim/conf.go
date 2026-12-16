@@ -10,10 +10,11 @@ import (
 
 // ShimConf is the parsed shim configuration.
 type ShimConf struct {
-	Force       bool              // force=true|1
-	ReadyGate   bool              // ready_gate=true|1
-	ShimInstall string            // shim_install=auto|on|off (default: auto)
-	Raw         map[string]string // all key=value pairs for forward compat
+	Force        bool              // force=true|1
+	ReadyGate    bool              // ready_gate=true|1
+	ShimInstall  string            // shim_install=auto|on|off (default: auto)
+	VerifySocket string            // verify_socket=/abs/path to the server's Unix socket (operator-controlled)
+	Raw          map[string]string // all key=value pairs for forward compat
 }
 
 // ShimConfPath returns the config file path under root.
@@ -74,6 +75,13 @@ func ReadShimConf(root string) (ShimConf, error) {
 		default:
 			return conf, fmt.Errorf("shim.conf: invalid shim_install value %q (expected auto, on, or off)", v)
 		}
+	}
+	if v, ok := conf.Raw["verify_socket"]; ok {
+		v = strings.TrimSpace(v)
+		if v != "" && !filepath.IsAbs(v) {
+			return conf, fmt.Errorf("shim.conf: invalid verify_socket value %q (expected an absolute Unix socket path)", v)
+		}
+		conf.VerifySocket = v
 	}
 	return conf, nil
 }

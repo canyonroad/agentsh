@@ -54,7 +54,8 @@ type Session struct {
 	currentSpanID     string // W3C trace context: parent span ID (16 hex chars)
 	currentTraceFlags string // W3C trace context: trace flags (2 hex chars, e.g. "01")
 	execMu            sync.Mutex
-	shimToken         string // per-session credential for shim recursion-guard verification
+	shimToken         string         // per-session credential for shim recursion-guard verification
+	shimRoots         map[int]uint64 // pid -> kernel start time of processes agentsh spawned/attached for this session
 
 	workspaceUnmount func() error
 
@@ -121,6 +122,37 @@ func (s *Session) VerifyShimToken(token string) bool {
 	}
 	expected := s.ShimToken()
 	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+}
+
+// AddShimRoot records a process root that agentsh started or attached for this
+// session. The shell-shim bypass verifier accepts a caller only when its
+// kernel-reported process ancestry includes one of these roots.
+func (s *Session) AddShimRoot(pid int) {
+	if pid <= 0 {
+		return
+	}
+	start, ok := procStartTime(pid)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if s.shimRoots == nil {
+		s.shimRoots = make(map[int]uint64)
+	}
+	s.shimRoots[pid] = start
+	s.mu.Unlock()
+}
+
+// ShimRoots returns a snapshot of the recorded process roots (pid -> kernel
+// start time).
+func (s *Session) ShimRoots() map[int]uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int]uint64, len(s.shimRoots))
+	for pid, start := range s.shimRoots {
+		out[pid] = start
+	}
+	return out
 }
 
 // SetPolicyEngine stores the session-specific policy engine with expanded variables.

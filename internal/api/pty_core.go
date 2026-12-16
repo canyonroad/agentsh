@@ -259,6 +259,7 @@ func (a *App) startPTY(ctx context.Context, sessionID string, req ptyStartParams
 		return nil, http.StatusInternalServerError, err
 	}
 	sess.SetCurrentProcessPID(ps.PID())
+	sess.AddShimRoot(ps.PID())
 	pgid := getProcessGroupID(ps.PID())
 
 	// Hand the wrapper's fds to its handlers, then attach the tracer, mirroring

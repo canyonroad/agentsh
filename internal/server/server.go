@@ -891,6 +891,12 @@ func New(cfg *config.Config) (*Server, error) {
 			ReadHeaderTimeout: 15 * time.Second,
 			ReadTimeout:       readTimeout,
 			WriteTimeout:      writeTimeout,
+			// Unix-socket requests carry kernel peer credentials; the
+			// shell-shim verifier uses the peer PID to bind the session
+			// credential to the session's process tree.
+			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+				return api.WithPeerCreds(ctx, c)
+			},
 		}
 	}
 unixDone:

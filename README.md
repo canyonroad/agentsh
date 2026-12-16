@@ -215,6 +215,15 @@ agentsh shim install-shell \
 
 This writes `/etc/agentsh/shim.conf` with `force=true`, which the shim reads at startup. The config file works regardless of how the shell is spawned (unlike env vars or profile scripts). `AGENTSH_SHIM_FORCE=1` in the process environment achieves the same effect per-process.
 
+### In-session shell shortcut (verify socket)
+
+Inside a session the shim may skip re-wrapping a nested shell. That shortcut is only authorized over an operator-configured Unix socket with kernel peer credentials — never through `AGENTSH_SERVER` or a token alone:
+
+1. Enable the server's Unix socket (`server.unix_socket.enabled: true`, `server.unix_socket.path: /run/agentsh/agentsh.sock`, protected directory, mode `0600`/`0660`).
+2. Add `verify_socket=/run/agentsh/agentsh.sock` to `/etc/agentsh/shim.conf` (operator-owned, root-owned file).
+
+The server accepts the credential only when the connection's kernel-reported process is in that session's process tree. Without `verify_socket` the shim routes nested shells through `agentsh exec` instead.
+
 **Recommended pattern:** run agentsh as a sidecar (or PID 1) in the same pod/service and share a workspace volume; the shim ensures every shell hop stays under policy.
 
 ---

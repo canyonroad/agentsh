@@ -142,10 +142,27 @@ func TestShellShim_UsesPATHWhenAgentshBinUnset(t *testing.T) {
 	}
 }
 
+// shimCredentialServer starts a Unix-socket shim-verify server and writes an
+// operator shim.conf pointing at it under a temp root. Returns the conf root.
 func shimCredentialServer(t *testing.T, sessionID, token string) string {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/sessions/"+sessionID+"/shim-verify" {
+	base := os.TempDir()
+	if runtime.GOOS == "darwin" {
+		base = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(base, "shimv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "v.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/sessions/"+sessionID+"/shim-verify", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
@@ -157,9 +174,34 @@ func shimCredentialServer(t *testing.T, sessionID, token string) string {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	confRoot := t.TempDir()
+	confDir := filepath.Join(confRoot, "etc", "agentsh")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "shim.conf"), []byte("verify_socket="+sockPath+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return confRoot
+}
+
+// writeShimConfRoot returns a temp shim.conf root containing content.
+func writeShimConfRoot(t *testing.T, content string) string {
+	t.Helper()
+	root := t.TempDir()
+	confDir := filepath.Join(root, "etc", "agentsh")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "shim.conf"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }
 
 func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
@@ -181,13 +223,13 @@ func TestShellShim_RecursionGuardExecsRealShell(t *testing.T) {
 		t.Fatalf("write sh.real: %v", err)
 	}
 
-	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
+	confRoot := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-lc", "echo hi")
 	cmd.Env = append(os.Environ(),
+		"AGENTSH_SHIM_CONF_ROOT="+confRoot,
 		"AGENTSH_IN_SESSION=1",
 		"AGENTSH_SESSION_ID=sess-recursion",
 		"AGENTSH_IN_SESSION_TOKEN=secret",
-		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
 	)
 	out, err := cmd.CombinedOutput()
@@ -218,13 +260,13 @@ func TestShellShim_RecursionGuardFallsBackToPathWhenNoReal(t *testing.T) {
 
 	// Note: NOT creating sh.real - testing PATH fallback
 
-	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
+	confRoot := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-c", "echo PATH_FALLBACK_OK")
 	cmd.Env = append(os.Environ(),
+		"AGENTSH_SHIM_CONF_ROOT="+confRoot,
 		"AGENTSH_IN_SESSION=1",
 		"AGENTSH_SESSION_ID=sess-recursion",
 		"AGENTSH_IN_SESSION_TOKEN=secret",
-		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
 		"AGENTSH_SHIM_DEBUG=1",
 		// PATH includes /bin and /usr/bin where real sh exists
@@ -562,7 +604,7 @@ func repoRootOrSkip(t *testing.T) string {
 
 func buildOrSkip(t *testing.T, repoRoot, pkg, out string) {
 	t.Helper()
-	cmd := exec.Command("go", "build", "-o", out, pkg)
+	cmd := exec.Command("go", "build", "-tags", "shimtest", "-o", out, pkg)
 	cmd.Dir = repoRoot
 	b, err := cmd.CombinedOutput()
 	if err != nil {
@@ -640,4 +682,59 @@ func openPTY() (*os.File, *os.File, error) {
 		return nil, nil, err
 	}
 	return os.NewFile(uintptr(mfd), "pty-master"), os.NewFile(uintptr(sfd), "pty-slave"), nil
+}
+
+// A caller-selected HTTP server returning 204 on shim-verify must not
+// authorize the shortcut: the verifier socket comes only from operator
+// shim.conf, so without one the shim routes through agentsh exec.
+func TestShellShim_IgnoresCallerSelectedVerifyServer(t *testing.T) {
+	repoRoot := repoRootOrSkip(t)
+	tmp := t.TempDir()
+
+	shimBin := filepath.Join(tmp, "agentsh-shell-shim")
+	buildOrSkip(t, repoRoot, "./cmd/agentsh-shell-shim", shimBin)
+
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	shimPath := filepath.Join(binDir, "sh")
+	copyFile(t, shimBin, shimPath, 0o755)
+	realPath := filepath.Join(binDir, "sh.real")
+	if err := os.WriteFile(realPath, []byte("#!/bin/sh\necho REAL_SHELL_RAN\n"), 0o755); err != nil {
+		t.Fatalf("write sh.real: %v", err)
+	}
+
+	fakeAgentsh := filepath.Join(tmp, "fake-agentsh")
+	logPath := filepath.Join(tmp, "agentsh.log")
+	writeFakeAgentsh(t, fakeAgentsh, logPath)
+
+	fakeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(fakeServer.Close)
+
+	confRoot := writeShimConfRoot(t, "force=true\n")
+	cmd := exec.Command(shimPath, "-c", "echo hi")
+	cmd.Env = append(os.Environ(),
+		"AGENTSH_SHIM_CONF_ROOT="+confRoot,
+		"AGENTSH_IN_SESSION=1",
+		"AGENTSH_SESSION_ID=sess-recursion",
+		"AGENTSH_IN_SESSION_TOKEN=secret",
+		"AGENTSH_SERVER="+fakeServer.URL,
+		"AGENTSH_BIN="+fakeAgentsh,
+		"FAKE_AGENTSH_LOG="+logPath,
+		"AGENTSH_SHIM_DEBUG=1",
+	)
+	out, _ := cmd.CombinedOutput()
+	if strings.Contains(string(out), "REAL_SHELL_RAN") {
+		t.Fatalf("caller-selected HTTP verifier authorized the shortcut: %q", string(out))
+	}
+	if !strings.Contains(string(out), "session credential not verified") {
+		t.Fatalf("expected credential to be rejected, got %q", string(out))
+	}
+	lines := mustReadLines(t, logPath)
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "ARG0=exec") {
+		t.Fatalf("expected shim to route through agentsh exec, got %v", lines)
+	}
 }
