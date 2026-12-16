@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"runtime"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -32,9 +33,22 @@ func (a *App) verifyShimSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess, ok := a.sessions.Get(id)
-	if !ok || !sess.VerifyShimToken(req.Token) {
+	// Accept a bypass credential only when the session's commands are
+	// themselves intercepted (seccomp execve, ptrace, or the Windows driver),
+	// the same condition wrap-init reports as SafeToBypassShellShim.
+	if !ok || !a.shimBypassEligible() || !sess.VerifyShimToken(req.Token) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid shim credential"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// shimBypassEligible reports whether shell-shim bypass credentials may be
+// issued or accepted: the in-session shortcut is only safe when commands are
+// already under execve interception.
+func (a *App) shimBypassEligible() bool {
+	if runtime.GOOS == "windows" || a.ptraceTracer != nil {
+		return true
+	}
+	return a.cfg.Sandbox.Seccomp.Execve.Enabled
 }

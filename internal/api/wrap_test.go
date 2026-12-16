@@ -946,6 +946,9 @@ func TestWrapInit_SafeToBypassShellShim_SeccompExecveEnabled(t *testing.T) {
 	if !resp.SafeToBypassShellShim {
 		t.Fatal("expected execve-enabled seccomp mode to be safe to bypass the shell shim")
 	}
+	if resp.ShimToken == "" {
+		t.Fatal("execve-enabled wrap should issue a shim bypass token")
+	}
 }
 
 func TestWrapInit_SafeToBypassShellShim_SeccompExecveDisabled(t *testing.T) {
@@ -977,6 +980,9 @@ func TestWrapInit_SafeToBypassShellShim_SeccompExecveDisabled(t *testing.T) {
 	}
 	if resp.SafeToBypassShellShim {
 		t.Fatal("expected execve-disabled seccomp mode to require the shell shim")
+	}
+	if resp.ShimToken != "" {
+		t.Fatalf("execve-disabled wrap must not issue a shim bypass token, got %q", resp.ShimToken)
 	}
 }
 
@@ -1011,6 +1017,9 @@ func TestWrapInit_HTTPResponseIncludesSafeToBypassShellShimFalse(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), `"safe_to_bypass_shell_shim":false`) {
 		t.Fatalf("expected serialized response to include safe_to_bypass_shell_shim=false, got %s", rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), `"shim_token"`) {
+		t.Fatalf("execve-disabled wrap response must not include shim_token, got %s", rr.Body.String())
 	}
 }
 
