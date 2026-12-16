@@ -261,6 +261,7 @@ health:
 policies:
   dir: "/etc/agentsh/policies"
   default: "default"
+  allowed: ["default", "agent-sandbox"]
 
 sessions:
   base_dir: "${tmp}/sessions"

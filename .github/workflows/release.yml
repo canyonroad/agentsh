@@ -358,35 +358,41 @@ jobs:
         run: |
           ditto -c -k --keepParent build/AgentSH.app build/AgentSH.zip
 
-          # Submit and capture submission ID
-          SUBMIT_OUT=$(xcrun notarytool submit build/AgentSH.zip \
+          # Submit and capture submission ID (best-effort: a missing/expired
+          # Apple Developer agreement fails submission with 403; ship the
+          # signed app and re-staple later once the agreement is renewed).
+          if ! SUBMIT_OUT=$(xcrun notarytool submit build/AgentSH.zip \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_PASSWORD" \
             --team-id "$TEAM_ID" \
-            --output-format json)
-          echo "$SUBMIT_OUT"
-          SUBMISSION_ID=$(echo "$SUBMIT_OUT" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
-          echo "Submission ID: $SUBMISSION_ID"
-
-          # Wait for completion (best-effort — if it times out, use staple-macos workflow later)
-          if xcrun notarytool wait "$SUBMISSION_ID" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$TEAM_ID" \
-            --timeout 35m; then
-            xcrun notarytool info "$SUBMISSION_ID" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_PASSWORD" \
-              --team-id "$TEAM_ID"
-            xcrun stapler staple build/AgentSH.app
-            echo "NOTARIZED=true" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Notarization timed out (submission $SUBMISSION_ID). Run staple-macos workflow later."
-            xcrun notarytool info "$SUBMISSION_ID" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_PASSWORD" \
-              --team-id "$TEAM_ID" || true
+            --output-format json); then
+            echo "::warning::Notarization submission failed (check Apple Developer agreements). Shipping un-notarized app; re-run staple-macos.yml after fixing."
             echo "NOTARIZED=false" >> "$GITHUB_ENV"
+          else
+            echo "$SUBMIT_OUT"
+            SUBMISSION_ID=$(echo "$SUBMIT_OUT" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+            echo "Submission ID: $SUBMISSION_ID"
+
+            # Wait for completion (best-effort — if it times out, use staple-macos workflow later)
+            if xcrun notarytool wait "$SUBMISSION_ID" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" \
+              --team-id "$TEAM_ID" \
+              --timeout 35m; then
+              xcrun notarytool info "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$TEAM_ID"
+              xcrun stapler staple build/AgentSH.app
+              echo "NOTARIZED=true" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Notarization timed out (submission $SUBMISSION_ID). Run staple-macos workflow later."
+              xcrun notarytool info "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$TEAM_ID" || true
+              echo "NOTARIZED=false" >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: Create DMG and upload to release
