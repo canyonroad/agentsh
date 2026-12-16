@@ -28,13 +28,13 @@ func TestShellShim_RecursionGuardRejectsForgedCredential(t *testing.T) {
 	shimPath := filepath.Join(binDir, "sh")
 	copyFile(t, shimBin, shimPath, 0o755)
 
-	verifyURL := shimCredentialServer(t, "sess-recursion", "secret")
+	confRoot := shimCredentialServer(t, "sess-recursion", "secret")
 	cmd := exec.Command(shimPath, "-c", "echo FORGED_MARKER_RAN")
 	cmd.Env = append(os.Environ(),
+		"AGENTSH_SHIM_CONF_ROOT="+confRoot,
 		"AGENTSH_IN_SESSION=1",
 		"AGENTSH_SESSION_ID=sess-recursion",
 		"AGENTSH_IN_SESSION_TOKEN=forged",
-		"AGENTSH_SERVER="+verifyURL,
 		"AGENTSH_BIN=/nonexistent/agentsh",
 		"AGENTSH_SHIM_FORCE=1",
 		"AGENTSH_SHIM_DEBUG=1",

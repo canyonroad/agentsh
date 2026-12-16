@@ -166,7 +166,10 @@ func main() {
 		seccompFilters = kernelinstall.SeccompFilterCount()
 	}
 	debugLog("recursion check: AGENTSH_IN_SESSION=%q session=%q Seccomp_filters=%d", inSession, sessionID, seccompFilters)
-	if inSessionCredentialValid(inSession, inSessionToken, sessionID, verifyInSessionSession) {
+	verifyFn := func(sid, tok string) bool {
+		return verifyInSessionSession(conf.VerifySocket, sid, tok)
+	}
+	if inSessionCredentialValid(inSession, inSessionToken, sessionID, verifyFn) {
 		inSessShell, inSessErr := resolveRealShell(shellName)
 		if inSessErr != nil {
 			// Fall back to looking up the shell in PATH (skipping ourselves)

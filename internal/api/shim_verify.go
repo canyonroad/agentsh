@@ -40,6 +40,15 @@ func (a *App) verifyShimSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid shim credential"})
 		return
 	}
+	// Possession of the bearer token is not enough: the request must arrive
+	// over a Unix socket whose kernel-reported peer process belongs to this
+	// session's process tree (or a session process root). An external launcher
+	// replaying the token has no such ancestry.
+	cred, hasCred := PeerCredFromContext(r.Context())
+	if !hasCred || !sessionProcessDescends(sess, cred.PID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid shim credential"})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

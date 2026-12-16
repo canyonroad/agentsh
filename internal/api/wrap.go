@@ -827,6 +827,12 @@ func (a *App) acceptNotifyFD(ctx context.Context, listener net.Listener, socketP
 	if hasMeta && meta.WrapperPID > 0 {
 		wrapperPID = meta.WrapperPID
 	}
+	// Record the kernel-verified wrapper process (SO_PEERCRED) as a shim
+	// verification root; meta.WrapperPID is caller-supplied and only used for
+	// cgroup/ptrace plumbing after validation.
+	if notifyPeerPID > 0 {
+		s.AddShimRoot(notifyPeerPID)
+	}
 
 	var cleanup func() error
 	if wrapNeedsCgroupBeforeAck(a, s) {

@@ -433,6 +433,7 @@ func runCommandWithResourcesStreamingEmit(ctx context.Context, s *session.Sessio
 	pgid := 0
 	if cmd.Process != nil {
 		s.SetCurrentProcessPID(cmd.Process.Pid)
+		s.AddShimRoot(cmd.Process.Pid)
 		// Register PID→command_id for ESF event attribution.
 		if extra != nil && extra.cmdResolver != nil {
 			extra.cmdResolver.RegisterCommand(int32(cmd.Process.Pid), cmdID)

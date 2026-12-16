@@ -245,6 +245,36 @@ func TestShimConf_ShimInstall_InvalidValue(t *testing.T) {
 	}
 }
 
+func TestShimConf_VerifySocket(t *testing.T) {
+	root := t.TempDir()
+	writeTestConf(t, root, "verify_socket=/run/agentsh/verify.sock\n")
+	conf, err := ReadShimConf(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.VerifySocket != "/run/agentsh/verify.sock" {
+		t.Fatalf("VerifySocket = %q, want /run/agentsh/verify.sock", conf.VerifySocket)
+	}
+}
+
+func TestShimConf_VerifySocket_RejectsRelativePath(t *testing.T) {
+	root := t.TempDir()
+	writeTestConf(t, root, "verify_socket=relative/verify.sock\n")
+	if _, err := ReadShimConf(root); err == nil {
+		t.Fatal("expected error for relative verify_socket path")
+	}
+}
+
+func TestShimConf_VerifySocket_DefaultEmpty(t *testing.T) {
+	conf, err := ReadShimConf(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.VerifySocket != "" {
+		t.Fatalf("VerifySocket = %q, want empty when not configured", conf.VerifySocket)
+	}
+}
+
 // writeTestConf writes content to {root}/etc/agentsh/shim.conf.
 func writeTestConf(t *testing.T, root, content string) {
 	t.Helper()
