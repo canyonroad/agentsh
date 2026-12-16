@@ -5,6 +5,7 @@ package fuse
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/agentsh/agentsh/internal/platform"
@@ -203,5 +204,89 @@ func TestFuse_WriteChecksPolicyOnResolvedTarget(t *testing.T) {
 	}
 	if got, err := os.ReadFile(target); err != nil || string(got) != "x" {
 		t.Fatalf("target changed: %q, %v", got, err)
+	}
+}
+
+// Chmod, Truncate and Utimens follow symlinks in the backing syscall, so
+// policy must judge the resolved target path in evaluate mode too.
+func TestFuse_EvaluateModeChmodTruncateUtimensUseResolvedTarget(t *testing.T) {
+	root, outside := evalFuseSetup(t)
+	secret := filepath.Join(outside, "secret")
+	inSecret := filepath.Join(root, "in-secret")
+	for _, p := range []string{secret, inSecret} {
+		if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("in-secret", filepath.Join(root, "inlink")); err != nil {
+		t.Fatal(err)
+	}
+	resolvedSecret, err := filepath.EvalSymlinks(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath: root,
+		PolicyEngine: opPathPolicy{
+			resolvedSecret: {platform.FileOpWrite: platform.DecisionDeny},
+			inSecret:       {platform.FileOpWrite: platform.DecisionDeny},
+		},
+	}})
+	times := []fuse.Timespec{{Sec: 1, Nsec: 0}, {Sec: 1, Nsec: 0}}
+	for _, tc := range []struct {
+		name string
+		op   func() int
+	}{
+		{"Chmod outside", func() int { return fs.Chmod("/link", 0o600) }},
+		{"Truncate outside", func() int { return fs.Truncate("/link", 0, 0) }},
+		{"Utimens outside", func() int { return fs.Utimens("/link", times) }},
+		{"Chmod in-root", func() int { return fs.Chmod("/inlink", 0o600) }},
+		{"Truncate in-root", func() int { return fs.Truncate("/inlink", 0, 0) }},
+		{"Utimens in-root", func() int { return fs.Utimens("/inlink", times) }},
+	} {
+		if got := tc.op(); got != -fuse.EACCES {
+			t.Fatalf("%s through symlink to denied target = %d, want EACCES", tc.name, got)
+		}
+	}
+	for _, p := range []string{secret, inSecret} {
+		if got, err := os.ReadFile(p); err != nil || string(got) != "secret" {
+			t.Fatalf("denied target %s changed: %q, %v", p, got, err)
+		}
+	}
+}
+
+func TestFuse_ChownChecksResolvedTargetPolicy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Chown is a no-op on Windows")
+	}
+	root, outside := evalFuseSetup(t)
+	secret := filepath.Join(outside, "secret")
+	allowed := filepath.Join(root, "allowed")
+	for _, p := range []string{secret, allowed} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	resolvedSecret, err := filepath.EvalSymlinks(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := newFuseFS(Config{FSConfig: platform.FSConfig{
+		SourcePath: root,
+		PolicyEngine: opPathPolicy{
+			resolvedSecret: {platform.FileOpWrite: platform.DecisionDeny},
+		},
+	}})
+	if got := fs.Chown("/link", uint32(os.Getuid()), uint32(os.Getgid())); got != -fuse.EACCES {
+		t.Fatalf("Chown through symlink to denied target = %d, want EACCES", got)
+	}
+	if got := fs.Chown("/allowed", uint32(os.Getuid()), uint32(os.Getgid())); got != 0 {
+		t.Fatalf("Chown on allowed path = %d, want success", got)
 	}
 }

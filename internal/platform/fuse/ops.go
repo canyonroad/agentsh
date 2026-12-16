@@ -89,8 +89,9 @@ func (f *fuseFS) checkPolicyAtReal(fusePath, realPath string, operation platform
 	return f.applyApproval(fusePath, operation, f.cfg.PolicyEngine.CheckFile(realPath, operation))
 }
 
-// resolveOpenPolicyPath returns the backing path policy should judge for a
-// target-following open/create. Parent symlinks and the leaf symlink are
+// resolveTargetPolicyPath returns the backing path policy should judge for an
+// operation whose syscall follows symlinks (open/create, chmod, truncate,
+// utimens, chown). Parent symlinks and the leaf symlink are
 // resolved the way the kernel will resolve them, including a dangling leaf
 // symlink's target (where O_CREAT creates the file). In-root targets keep the
 // configured source-root prefix so rules compiled with ${PROJECT_ROOT} match;
@@ -98,7 +99,7 @@ func (f *fuseFS) checkPolicyAtReal(fusePath, realPath string, operation platform
 // applies normal file_rules to it. When resolution fails (missing parent,
 // symlink loop, permission) the lexical path is kept and the kernel reports
 // its normal error.
-func (f *fuseFS) resolveOpenPolicyPath(path string) string {
+func (f *fuseFS) resolveTargetPolicyPath(path string) string {
 	candidate := f.realPath(path)
 	root, err := filepath.EvalSymlinks(filepath.Clean(f.realRoot))
 	if err != nil {
@@ -340,7 +341,7 @@ func (f *fuseFS) Open(path string, flags int) (int, uint64) {
 		return -fuse.EACCES, 0
 	}
 
-	policyPath := f.resolveOpenPolicyPath(path)
+	policyPath := f.resolveTargetPolicyPath(path)
 	decision, approvalID := f.checkPolicyAtReal(path, policyPath, operation)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_open", virtPath, operation, decision, true, approvalID)
@@ -374,7 +375,7 @@ func (f *fuseFS) Create(path string, flags int, mode uint32) (int, uint64) {
 		return -fuse.EACCES, 0
 	}
 
-	policyPath := f.resolveOpenPolicyPath(path)
+	policyPath := f.resolveTargetPolicyPath(path)
 	decision, approvalID := f.checkPolicyAtReal(path, policyPath, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_create", virtPath, platform.FileOpCreate, decision, true, approvalID)
@@ -584,7 +585,7 @@ func (f *fuseFS) Chmod(path string, mode uint32) int {
 		return -fuse.EACCES
 	}
 
-	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
+	decision, approvalID := f.checkPolicyAtReal(path, f.resolveTargetPolicyPath(path), platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_chmod", virtPath, platform.FileOpWrite, decision, true, approvalID)
 		return -fuse.EACCES
@@ -688,7 +689,7 @@ func (f *fuseFS) Truncate(path string, size int64, fh uint64) int {
 		return -fuse.EACCES
 	}
 
-	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
+	decision, approvalID := f.checkPolicyAtReal(path, f.resolveTargetPolicyPath(path), platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_truncate", virtPath, platform.FileOpWrite, decision, true, approvalID)
 		return -fuse.EACCES
@@ -712,7 +713,7 @@ func (f *fuseFS) Utimens(path string, tmsp []fuse.Timespec) int {
 		return -fuse.EACCES
 	}
 
-	decision, approvalID := f.checkPolicy(path, platform.FileOpWrite)
+	decision, approvalID := f.checkPolicyAtReal(path, f.resolveTargetPolicyPath(path), platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_utimens", virtPath, platform.FileOpWrite, decision, true, approvalID)
 		return -fuse.EACCES

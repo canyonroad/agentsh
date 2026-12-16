@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentsh/agentsh/internal/platform"
 	cgofuse "github.com/winfsp/cgofuse/fuse"
 )
 
@@ -46,7 +47,20 @@ func timespecToTime(ts cgofuse.Timespec) time.Time {
 
 // Chown changes file ownership (Unix only).
 func (f *fuseFS) Chown(path string, uid uint32, gid uint32) int {
+	virtPath := f.virtPath(path)
 	realPath := f.realPath(path)
+	if f.cfg.SymlinkEscapeDeny && f.escapesRealRoot(realPath, true) {
+		f.emitEvent("file_chown", virtPath, platform.FileOpWrite, platform.DecisionDeny, true)
+		return -cgofuse.EACCES
+	}
+
+	decision, approvalID := f.checkPolicyAtReal(path, f.resolveTargetPolicyPath(path), platform.FileOpWrite)
+	if decision == platform.DecisionDeny {
+		f.emitEvent("file_chown", virtPath, platform.FileOpWrite, decision, true, approvalID)
+		return -cgofuse.EACCES
+	}
+	f.emitEvent("file_chown", virtPath, platform.FileOpWrite, decision, false, approvalID)
+
 	if err := os.Chown(realPath, int(uid), int(gid)); err != nil {
 		return toErrno(err)
 	}
