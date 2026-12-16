@@ -42,6 +42,9 @@ func newTestLLMProxy(t *testing.T, upstreamURL string) *Proxy {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// Close the JSONL storage before t.TempDir cleanup; Windows keeps the
+	// file locked while it is open.
+	t.Cleanup(func() { _ = p.storage.Close() })
 	return p
 }
 
