@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"time"
@@ -12,12 +13,22 @@ import (
 )
 
 func newActivateExtensionCmd() *cobra.Command {
-	return &cobra.Command{
+	var showStatus bool
+	cmd := &cobra.Command{
 		Use:   "activate-extension",
 		Short: "Activate the AgentSH system extension",
 		Long:  "Submits an activation request for the AgentSH system extension. Requires user approval in System Settings.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mgr := darwin.NewSysExtManager()
+			if showStatus {
+				status, err := mgr.Status()
+				if err != nil {
+					return err
+				}
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(status)
+			}
 
 			fmt.Println("Activating AgentSH system extension...")
 			result, err := mgr.Activate()
@@ -45,6 +56,8 @@ func newActivateExtensionCmd() *cobra.Command {
 			}
 		},
 	}
+	cmd.Flags().BoolVar(&showStatus, "status", false, "Print the system extension status as JSON and exit")
+	return cmd
 }
 
 // openFullDiskAccessSettings opens System Settings to the Full Disk Access pane.

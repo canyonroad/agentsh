@@ -12,15 +12,16 @@ import (
 
 // SysExtStatus represents the state of the System Extension.
 type SysExtStatus struct {
-	Installed   bool   `json:"installed"`              // true once systemextensionsctl reports the extension activated; does not imply Running
-	Running     bool   `json:"running"`                // true only on positive proof the launchd service state is "running"
-	ProbeFailed bool   `json:"probe_failed,omitempty"` // a liveness probe command failed or its output was unparseable
-	State       string `json:"state,omitempty"`        // raw launchd state ("running", "spawn scheduled", ...); "" if unknown
-	LastExit    string `json:"last_exit,omitempty"`    // last recorded launchd exit; suppressed while Running is true
-	Version     string `json:"version,omitempty"`
-	BundleID    string `json:"bundle_id,omitempty"`
-	ExtensionID string `json:"extension_id,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Installed        bool   `json:"installed"`                   // true once systemextensionsctl reports the extension activated; does not imply Running
+	AwaitingApproval bool   `json:"awaiting_approval,omitempty"` // true when systemextensionsctl reports "activated waiting for user"
+	Running          bool   `json:"running"`                     // true only on positive proof the launchd service state is "running"
+	ProbeFailed      bool   `json:"probe_failed,omitempty"`      // a liveness probe command failed or its output was unparseable
+	State            string `json:"state,omitempty"`             // raw launchd state ("running", "spawn scheduled", ...); "" if unknown
+	LastExit         string `json:"last_exit,omitempty"`         // last recorded launchd exit; suppressed while Running is true
+	Version          string `json:"version,omitempty"`
+	BundleID         string `json:"bundle_id,omitempty"`
+	ExtensionID      string `json:"extension_id,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 // SysExtManager manages the agentsh System Extension lifecycle.
@@ -90,6 +91,7 @@ func (m *SysExtManager) Status() (*SysExtStatus, error) {
 
 	liveness := CheckSysExtLiveness()
 	status.Installed = liveness.Activated
+	status.AwaitingApproval = liveness.AwaitingApproval
 	status.Running = liveness.Running
 	status.ProbeFailed = liveness.ProbeFailed
 	status.State = liveness.State
@@ -98,7 +100,7 @@ func (m *SysExtManager) Status() (*SysExtStatus, error) {
 		// status output; surface it only when the process is not up.
 		status.LastExit = liveness.LastExit
 	}
-	if liveness.ProbeFailed || (liveness.Activated && !liveness.Running) {
+	if liveness.ProbeFailed || liveness.AwaitingApproval || (liveness.Activated && !liveness.Running) {
 		status.Error = liveness.Detail
 	}
 

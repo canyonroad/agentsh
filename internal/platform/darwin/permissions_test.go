@@ -301,3 +301,49 @@ func TestComputeMissingPermissions_ProbeFailedBranch(t *testing.T) {
 		t.Errorf("HowToEnable = %q, must not show install guidance on probe failure", mp.HowToEnable)
 	}
 }
+
+func TestComputeMissingPermissions_AwaitingApprovalBranch(t *testing.T) {
+	p := &Permissions{SysExtAwaitingApproval: true, HasFullDiskAccess: true}
+	p.computeMissingPermissions()
+	mp := findMissing(t, p, "System Extension")
+	if !strings.Contains(mp.HowToEnable, "Approve the AgentSH system extension") {
+		t.Errorf("HowToEnable = %q, want approval guidance", mp.HowToEnable)
+	}
+	if strings.Contains(mp.HowToEnable, "Install the agentsh macOS app bundle") {
+		t.Errorf("HowToEnable = %q, must not show install guidance while waiting for approval", mp.HowToEnable)
+	}
+}
+
+func TestLogStatus_ShowsSystemExtensionGuidanceAtTierStandard(t *testing.T) {
+	p := &Permissions{
+		HasSystemExtension: false,
+		HasRootAccess:      true,
+		CanUsePF:           true,
+		HasFSEvents:        true,
+		Tier:               TierStandard,
+	}
+	p.computeMissingPermissions()
+	status := p.LogStatus()
+	if !strings.Contains(status, "To enable more features") {
+		t.Fatalf("TierStandard LogStatus omits the missing-permissions guidance:\n%s", status)
+	}
+	if !strings.Contains(status, "System Extension") || !strings.Contains(status, "Install the agentsh macOS app bundle") {
+		t.Fatalf("TierStandard LogStatus omits the System Extension diagnostic:\n%s", status)
+	}
+}
+
+func TestComputeMissingPermissions_SysExtActivatedHealthHint(t *testing.T) {
+	p := &Permissions{SysExtActivated: true, SysExtDetail: "activated but not running", HasFullDiskAccess: false}
+	p.computeMissingPermissions()
+	mp := findMissing(t, p, "System Extension")
+	if !strings.Contains(mp.HowToEnable, "Full Disk Access") || !strings.Contains(mp.HowToEnable, "/usr/bin/log show") {
+		t.Errorf("HowToEnable = %q, want FDA/log show hint when FDA is missing", mp.HowToEnable)
+	}
+
+	p = &Permissions{SysExtActivated: true, SysExtDetail: "activated but not running", HasFullDiskAccess: true}
+	p.computeMissingPermissions()
+	mp = findMissing(t, p, "System Extension")
+	if strings.Contains(mp.HowToEnable, "Full Disk Access") {
+		t.Errorf("HowToEnable = %q, must not mention FDA when HasFullDiskAccess is true", mp.HowToEnable)
+	}
+}

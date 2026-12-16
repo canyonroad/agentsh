@@ -149,6 +149,8 @@ func NewApp(cfg *config.Config, sessions *session.Manager, store *composite.Stor
 	if err != nil {
 		// Log but don't fail - platform features will be unavailable
 		fmt.Fprintf(os.Stderr, "platform init: %v\n", err)
+	} else if initErr := plat.Initialize(context.Background(), platform.Config{}); initErr != nil {
+		fmt.Fprintf(os.Stderr, "platform initialize: %v\n", initErr)
 	}
 
 	if cfg.Sessions.RealPaths && !config.FileMonitorBoolWithDefault(cfg.Sandbox.Seccomp.FileMonitor.EnforceWithoutFUSE, false) {

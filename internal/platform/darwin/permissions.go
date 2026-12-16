@@ -56,9 +56,10 @@ type Permissions struct {
 
 	// SysExtActivated distinguishes "activated but not running" (AMFI-blocked,
 	// crash-looping — see #441) from "not installed at all".
-	SysExtActivated   bool
-	SysExtDetail      string
-	SysExtProbeFailed bool
+	SysExtActivated        bool
+	SysExtAwaitingApproval bool
+	SysExtDetail           string
+	SysExtProbeFailed      bool
 
 	// Basic Permissions
 	HasRootAccess     bool
@@ -95,6 +96,7 @@ func DetectPermissions() *Permissions {
 	liveness := CheckSysExtLiveness()
 	p.HasSystemExtension = liveness.Running
 	p.SysExtActivated = liveness.Activated
+	p.SysExtAwaitingApproval = liveness.AwaitingApproval
 	p.SysExtDetail = liveness.Detail
 	p.SysExtProbeFailed = liveness.ProbeFailed
 
@@ -157,7 +159,7 @@ func (p *Permissions) computeMissingPermissions() {
 			Impact:      "Cannot intercept or block file operations. File monitoring unavailable.",
 			HowToEnable: "Install the agentsh macOS app bundle which includes the system extension.\n" +
 				"After installation, approve it in System Settings > Privacy & Security.",
-			Required: false,
+			Required: true,
 		}
 		switch {
 		case p.SysExtProbeFailed:
@@ -168,6 +170,14 @@ func (p *Permissions) computeMissingPermissions() {
 			mp.Impact = "System extension is activated but its process is not running. ESF enforcement is absent."
 			mp.HowToEnable = "Diagnose with: launchctl print system/<TeamID>.ai.canyonroad.agentsh.SysExt (TeamID: systemextensionsctl list)\n" +
 				"Detected: " + p.SysExtDetail
+		case p.SysExtAwaitingApproval:
+			mp.Impact = "System extension is waiting for your approval. ESF enforcement is not active yet."
+			mp.HowToEnable = "Approve the AgentSH system extension in System Settings > General > Login Items & Extensions " +
+				"(or Privacy & Security > Endpoint Security Extensions), then restart agentsh."
+		}
+		if (p.SysExtActivated || p.SysExtProbeFailed) && !p.HasFullDiskAccess {
+			mp.HowToEnable += "\nIf the extension crash-loops, grant Full Disk Access under System Settings > Privacy & Security > Full Disk Access " +
+				"and check /usr/bin/log show --predicate 'process == \"ai.canyonroad.agentsh.SysExt\"' --last 10m"
 		}
 		p.MissingPermissions = append(p.MissingPermissions, mp)
 	}
