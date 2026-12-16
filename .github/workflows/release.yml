@@ -20,7 +20,11 @@ env:
 
 jobs:
   goreleaser:
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 (noble): the multiarch arm64 packages come from
+    # ports.ubuntu.com noble, whose libseccomp-dev version must match the
+    # amd64 one. On newer ubuntu-latest images the amd64 repo ships a
+    # different libseccomp-dev and apt refuses the multiarch install.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
