@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/agentsh/agentsh/internal/auth"
@@ -98,8 +99,13 @@ func TestShimVerifyRejectsWhenExecveEnforcementDisabled(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/shim-verify", body)
 	rr := httptest.NewRecorder()
 	app.Router().ServeHTTP(rr, req)
-	if rr.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want %d when bypass is not safe (body=%s)", rr.Code, http.StatusForbidden, rr.Body.String())
+	want := http.StatusForbidden
+	if runtime.GOOS == "windows" {
+		// The Windows driver wrap always reports SafeToBypassShellShim: true.
+		want = http.StatusNoContent
+	}
+	if rr.Code != want {
+		t.Fatalf("status = %d, want %d when bypass is not safe (body=%s)", rr.Code, want, rr.Body.String())
 	}
 }
 
