@@ -7,9 +7,7 @@ agentsh can observe outbound TCP connections and, optionally, enforce per-sessio
 - `net_connect_blocked` when enforcement denies a connect in BPF.
 
 ## Enforcement model
-- If `sandbox.network.ebpf.enforce=true`, the BPF program default-denies and allows only:
-  - Loopback (127.0.0.1/::1)
-  - Policy-derived exact domains (resolved to IPs) and CIDRs (port-aware)
+- If `sandbox.network.ebpf.enforce=true`, the BPF program default-denies and allows only policy-derived exact domains (resolved to IPs) and CIDRs (port-aware), honouring rule order like the policy engine: the first matching `network_rules` entry decides, so an earlier allow can override a later broader deny (and vice versa).
 - Wildcard domains stay non-strict (default-deny disabled); an event `ebpf_enforce_non_strict` is emitted.
 - Domains are resolved and refreshed on a jittered interval bounded by `dns_max_ttl_seconds`; DNS cache is bounded.
 

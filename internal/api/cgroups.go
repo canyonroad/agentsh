@@ -89,7 +89,6 @@ func applyCgroupV2(ctx context.Context, emit storeEmitter, app *App, sessionID, 
 	ebpfEnabled := cfg.Sandbox.Network.EBPF.Enabled
 	ebpfRequired := cfg.Sandbox.Network.EBPF.Required
 	ebpfEnforce := cfg.Sandbox.Network.EBPF.Enforce
-	enforceNoDNS := cfg.Sandbox.Network.EBPF.EnforceWithoutDNS
 
 	memBytes := int64(0)
 	if lim.MaxMemoryMB > 0 {
@@ -333,10 +332,6 @@ func applyCgroupV2(ctx context.Context, emit storeEmitter, app *App, sessionID, 
 						allowCgid = cgid
 						maxTTL := time.Duration(cfg.Sandbox.Network.EBPF.DNSMaxTTLSeconds) * time.Second
 						ep, cidrs, denyKeys, denyCidrs, strict, hasDomains, ttlHint := buildAllowedEndpoints(pol, maxTTL)
-						if len(ep) == 0 && len(cidrs) == 0 && !enforceNoDNS {
-							// disable default deny when we couldn't resolve anything
-							strict = false
-						}
 						if err := ebpfPopulateAllowlist(coll, cgid, ep, cidrs, denyKeys, denyCidrs, strict); err != nil {
 							ev := types.Event{
 								ID:        uuid.NewString(),
