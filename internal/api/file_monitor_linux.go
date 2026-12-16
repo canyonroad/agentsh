@@ -85,7 +85,7 @@ func createFileHandler(cfg config.SandboxSeccompFileMonitorConfig, pol *policy.E
 		if allowRacyMutations {
 			slog.Warn("seccomp file monitor: racy path-based mutations allowed by configuration")
 		} else {
-			slog.Debug("seccomp file monitor: path-based mutations outside FUSE and fd-bound operations are denied")
+			slog.Debug("seccomp file monitor: mutations outside FUSE are denied (only read-only operations continue)")
 		}
 	}
 	if approvalMgr != nil {

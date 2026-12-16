@@ -660,17 +660,6 @@ func fileSyscallAllowsEmptyPath(nr int32, flags uint32) bool {
 	}
 }
 
-func isFdBoundFileOperation(pid int, nr int32, fileArgs FileArgs) bool {
-	if fileArgs.HasFdPath {
-		return true
-	}
-	if !fileSyscallAllowsEmptyPath(nr, fileArgs.Flags) {
-		return false
-	}
-	name, err := readStringWithFallback(pid, fileArgs.PathPtr, 4096)
-	return err == nil && name == ""
-}
-
 func resolveFileSymlinks(pid int, syscall int32, fileArgs FileArgs, path, path2 string) (string, string, bool, error) {
 	if syscall == unix.SYS_OPENAT2 && fileArgs.ResolveFlags != 0 {
 		resolved, err := resolveOpenat2Path(pid, fileArgs)

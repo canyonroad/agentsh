@@ -490,8 +490,18 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 	pid := int(req.Pid)
 	fileArgs := extractFileArgs(args)
 
+	// Invalid openat2 args (null open_how pointer or short struct): let the
+	// kernel return its own EINVAL without policy evaluation, matching the
+	// emulated path.
+	if args.Nr == unix.SYS_OPENAT2 && (fileArgs.HowPtr == 0 || args.Arg3 < 24) {
+		if err := NotifRespondContinue(int(fd), req.ID); err != nil {
+			slog.Debug("file handler: continue response failed", "pid", pid, "error", err)
+		}
+		return
+	}
+
 	// For openat2, resolve actual flags from the open_how struct in tracee memory.
-	if args.Nr == unix.SYS_OPENAT2 && fileArgs.HowPtr != 0 {
+	if args.Nr == unix.SYS_OPENAT2 {
 		howFlags, howMode, howResolve, err := readOpenHowWithFallback(pid, fileArgs.HowPtr)
 		if err != nil {
 			slog.Debug("file handler: failed to read open_how", "pid", pid, "error", err)
@@ -571,8 +581,6 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 	}
 
 	operation := syscallToOperation(args.Nr, fileArgs.Flags)
-	raceFree := h.strictMutations && !isReadOnlyFileOp(args.Nr, fileArgs.Flags) &&
-		isFdBoundFileOperation(pid, args.Nr, fileArgs)
 
 	frequest := FileRequest{
 		PID:             pid,
@@ -584,7 +592,6 @@ func handleFileNotification(goCtx context.Context, fd seccomp.ScmpFd, req *secco
 		Flags:           fileArgs.Flags,
 		Mode:            fileArgs.Mode,
 		SessionID:       sessID,
-		RaceFree:        raceFree,
 	}
 
 	result, ev := h.HandleContext(goCtx, frequest)
@@ -736,14 +743,11 @@ func handleFileNotificationEmulated(goCtx context.Context, fd seccomp.ScmpFd, re
 	}
 
 	operation := syscallToOperation(args.Nr, fileArgs.Flags)
-	raceFree := h.strictMutations && !isReadOnlyFileOp(args.Nr, fileArgs.Flags) &&
-		isFdBoundFileOperation(pid, args.Nr, fileArgs)
 
 	frequest := FileRequest{
 		PID: pid, Syscall: args.Nr, Path: path, Path2: path2,
 		Operation: operation, Flags: fileArgs.Flags, Mode: fileArgs.Mode, SessionID: sessID,
 		SymlinkSnapshot: symlinkSnapshot,
-		RaceFree:        raceFree,
 	}
 
 	// For non-emulated syscalls (CONTINUE path), do first ID validation

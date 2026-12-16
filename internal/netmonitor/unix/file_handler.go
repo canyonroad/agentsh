@@ -57,9 +57,6 @@ type FileRequest struct {
 	// policy check and the syscall (truncate through a symlink). It is denied
 	// when enforcement is active, but still audited in audit-only modes.
 	SymlinkSnapshot bool
-	// RaceFree is true when the syscall operates on an already-resolved file
-	// descriptor rather than a path that can be swapped after the check.
-	RaceFree bool
 }
 
 // FileResult holds the outcome of handling a file syscall.
@@ -69,7 +66,10 @@ type FileResult struct {
 }
 
 func fileResolutionFailureResult(h *FileHandler, syscall int32, fileArgs FileArgs) FileResult {
-	if h.enforce && (!isReadOnlyFileOp(syscall, fileArgs.Flags) || fileArgs.ResolveFlags != 0) {
+	// openat2 flags are read from mutable tracee memory, so under strict
+	// enforcement its sampled read-only classification is not trusted.
+	racyOpenat2 := h.strictMutations && syscall == sysunix.SYS_OPENAT2
+	if h.enforce && (racyOpenat2 || !isReadOnlyFileOp(syscall, fileArgs.Flags) || fileArgs.ResolveFlags != 0) {
 		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}
 	}
 	return FileResult{Action: ActionContinue}
@@ -210,6 +210,14 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 		dec.EffectiveDecision = "allow"
 	}
 
+	// openat2 flags live in mutable tracee memory (open_how): a sampled
+	// read-only open can be turned into a write after CONTINUE, so under
+	// strict enforcement it is never classified read-only.
+	readOnly := isReadOnlyFileOp(req.Syscall, req.Flags)
+	if h.strictMutations && req.Syscall == sysunix.SYS_OPENAT2 {
+		readOnly = false
+	}
+
 	if dec.EffectiveDecision == "deny" {
 		if !h.enforce {
 			// Audit-only mode: log but allow.
@@ -220,7 +228,7 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 		// deny-by-default policy makes every dynamically-linked command fail.
 		// The ptrace enforcer effectively allows both classes below; file_monitor
 		// matches it. Read-only only — writes/creates/deletes stay enforced.
-		if isReadOnlyFileOp(req.Syscall, req.Flags) {
+		if readOnly {
 			// (1) Standard system DIRECTORY NODES (/, /dev, /proc/self, /etc, ...).
 			// EXACT match — does NOT extend to contents (a deny of /etc/secret
 			// still stands). Overrides ANY deny rule (catch-all or explicit) for
@@ -257,13 +265,16 @@ func (h *FileHandler) HandleContext(ctx context.Context, req FileRequest) (FileR
 		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}, h.buildFileEvent(req, dec, true, false)
 	}
 
-	// A path-based mutation can be redirected between this check and the
-	// kernel's CONTINUE. Fail closed unless the operation is read-only, already
-	// bound to an fd, or the operator explicitly allows the racy behavior.
-	if h.enforce && h.strictMutations && !req.RaceFree && !isReadOnlyFileOp(req.Syscall, req.Flags) {
+	// A mutation that seccomp cannot bind to the policy-checked object can be
+	// redirected between this check and the kernel's CONTINUE: the path arg is
+	// mutable memory, numeric fds are not pinned (the kernel looks them up
+	// after CONTINUE), and openat2 flags live in mutable open_how memory. Fail
+	// closed unless the syscall is read-only from kernel-held arguments or the
+	// operator explicitly allows the racy behavior.
+	if h.enforce && h.strictMutations && !readOnly {
 		dec.EffectiveDecision = "deny"
 		dec.Rule = "seccomp-race-free-mutation"
-		dec.Message = "mutating path operations cannot be safely bound to the policy-checked object"
+		dec.Message = "mutating operations cannot be safely bound to the policy-checked object"
 		return FileResult{Action: ActionDeny, Errno: int32(sysunix.EACCES)}, h.buildFileEvent(req, dec, true, false)
 	}
 

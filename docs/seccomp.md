@@ -82,7 +82,7 @@ File monitoring uses `SECCOMP_RET_USER_NOTIF` to evaluate filesystem policy for 
 
 `openat2` is still trapped when file monitoring is enabled because its flags live in the user-space `open_how` struct; seccomp-BPF cannot dereference that pointer safely in the kernel filter.
 
-When enforcement is active, path-based mutations that seccomp cannot bind to the checked object fail closed outside FUSE-managed paths. This closes the race where a sibling thread changes a path after the policy check but before `SECCOMP_USER_NOTIF_FLAG_CONTINUE`. Fd-bound operations (`ftruncate`, `fchmod`, `fsetxattr`, `futimens`, etc.) and read-only operations continue normally. Set `allow_racy_mutations: true` only when compatibility is more important than this boundary; it restores the previous racy `CONTINUE` behavior.
+When strict mutation enforcement is active outside FUSE-managed paths, all mutating syscalls fail closed because seccomp cannot pin their operands: path strings, fd numbers, `AT_EMPTY_PATH` directory descriptors, and `openat2`'s `open_how` struct can all change after the policy check. Policy-evaluated `openat2` requests are denied even when their sampled flags look read-only. Plain read-only `open`/`stat`/`access`/`readlink` operations and FUSE-managed paths keep their existing behavior. Set `allow_racy_mutations: true` only when compatibility is more important than this boundary; it restores the previous mutable-operand behavior.
 
 ## Signal Interception
 
