@@ -102,3 +102,68 @@ func TestDriverClient_RegistryPolicyHandler(t *testing.T) {
 		t.Errorf("reply decision = %d, want DecisionDeny", decision)
 	}
 }
+
+// Disconnect must not hold the handler mutex while it joins the receive loop:
+// an in-flight handler needs that mutex to read its callback and return.
+func TestDriverClient_DisconnectDoesNotHoldHandlerMutexWhileWaiting(t *testing.T) {
+	var readHandle, writeHandle windows.Handle
+	if err := windows.CreatePipe(&readHandle, &writeHandle, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(writeHandle)
+
+	client := NewDriverClient()
+	client.port = readHandle
+	client.connected.Store(true)
+	client.SetProcessEventHandler(func(uint64, uint32, uint32, uint64, bool) {})
+
+	release := make(chan struct{})
+	client.wg.Add(1)
+	go func() {
+		defer client.wg.Done()
+		<-release
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- client.Disconnect() }()
+
+	locked := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.mu.TryLock() {
+			client.mu.Unlock()
+			locked = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !locked {
+		close(release)
+		<-done
+		t.Fatal("Disconnect held the handler mutex while waiting for the receive loop")
+	}
+
+	msgDone := make(chan struct{})
+	go func() {
+		// MsgProcessCreated: header(16) + token(8) + pid(4) + ppid(4) + createTime(8)
+		client.handleProcessEvent(make([]byte, 40), true)
+		close(msgDone)
+	}()
+	select {
+	case <-msgDone:
+	case <-time.After(time.Second):
+		close(release)
+		<-done
+		t.Fatal("in-flight handler deadlocked against Disconnect")
+	}
+
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Disconnect returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Disconnect did not return after the receive loop finished")
+	}
+}

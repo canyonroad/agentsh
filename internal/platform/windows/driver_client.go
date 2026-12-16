@@ -168,7 +168,8 @@ type DriverClient struct {
 	connected             atomic.Bool
 	stopChan              chan struct{}
 	wg                    sync.WaitGroup
-	mu                    sync.Mutex
+	lifecycleMu           sync.Mutex // serializes Connect and Disconnect
+	mu                    sync.Mutex // guards handler pointers, port and stopChan; never held across wg.Wait
 	msgCounter            atomic.Uint64
 	processHandler        ProcessEventHandler
 	filePolicyHandler     FilePolicyHandler
@@ -185,8 +186,8 @@ func NewDriverClient() *DriverClient {
 
 // Connect establishes connection to the mini filter driver
 func (c *DriverClient) Connect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 
 	if c.connected.Load() {
 		return fmt.Errorf("already connected")
@@ -219,34 +220,49 @@ func (c *DriverClient) Connect() error {
 		return fmt.Errorf("failed to connect to driver: %w", err)
 	}
 
+	stop := make(chan struct{})
+	c.mu.Lock()
 	c.port = port
+	c.stopChan = stop
 	c.connected.Store(true)
+	c.mu.Unlock()
 
-	// Start message loop
+	// Start message loop with stable port and stop-channel values so a later
+	// Disconnect cannot race the loop's reads.
 	c.wg.Add(1)
-	go c.messageLoop()
+	go c.messageLoop(port, stop)
 
 	return nil
 }
 
 // Disconnect closes the connection to the driver
 func (c *DriverClient) Disconnect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 
+	c.mu.Lock()
 	if !c.connected.Load() {
+		c.mu.Unlock()
 		return nil
 	}
+	stop := c.stopChan
+	port := c.port
+	c.connected.Store(false)
+	c.port = 0
+	c.stopChan = nil
+	c.mu.Unlock()
 
-	close(c.stopChan)
-	if c.port != 0 {
-		windows.CloseHandle(c.port)
-		c.port = 0
+	// Close the stop channel and port outside the lock, then join the loop
+	// without holding the handler mutex: an in-flight handler needs that
+	// mutex to read its callback and return, so holding it across wg.Wait
+	// deadlocks shutdown.
+	if stop != nil {
+		close(stop)
+	}
+	if port != 0 {
+		windows.CloseHandle(port)
 	}
 	c.wg.Wait()
-
-	c.connected.Store(false)
-	c.stopChan = make(chan struct{})
 
 	return nil
 }
@@ -285,7 +301,7 @@ func (c *DriverClient) SetSuspendedProcessHandler(handler SuspendedProcessHandle
 }
 
 // messageLoop handles incoming messages from the driver
-func (c *DriverClient) messageLoop() {
+func (c *DriverClient) messageLoop(port windows.Handle, stop <-chan struct{}) {
 	defer c.wg.Done()
 
 	msgBuf := make([]byte, 4096)
@@ -293,18 +309,18 @@ func (c *DriverClient) messageLoop() {
 
 	for {
 		select {
-		case <-c.stopChan:
+		case <-stop:
 			return
 		default:
 		}
 
 		// Get message from driver with timeout
 		var bytesReturned uint32
-		messageID, err := filterGetMessage(c.port, msgBuf, uint32(len(msgBuf)), &bytesReturned)
+		messageID, err := filterGetMessage(port, msgBuf, uint32(len(msgBuf)), &bytesReturned)
 		if err != nil {
 			// Timeout or error, check if we should stop
 			select {
-			case <-c.stopChan:
+			case <-stop:
 				return
 			default:
 				continue
@@ -319,7 +335,7 @@ func (c *DriverClient) messageLoop() {
 		replyLen := c.handleMessage(msgBuf[:bytesReturned], replyBuf[filterReplyHeaderSize:])
 		if replyLen > 0 {
 			if reply := frameFilterReply(replyBuf, replyLen, messageID); reply != nil {
-				_ = filterReplyMessage(c.port, reply)
+				_ = filterReplyMessage(port, reply)
 			}
 		}
 	}
