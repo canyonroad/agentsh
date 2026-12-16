@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/agentsh/agentsh/internal/auth"
@@ -17,6 +18,11 @@ import (
 
 func newShimVerifyTestApp(t *testing.T) (*App, *session.Manager, *session.Session) {
 	t.Helper()
+	return newShimVerifyTestAppWithExecve(t, true)
+}
+
+func newShimVerifyTestAppWithExecve(t *testing.T, execveEnabled bool) (*App, *session.Manager, *session.Session) {
+	t.Helper()
 	dir := t.TempDir()
 	keysPath := filepath.Join(dir, "keys.yaml")
 	if err := os.WriteFile(keysPath, []byte("- id: agent\n  key: sk-agent\n  role: agent\n"), 0o600); err != nil {
@@ -27,6 +33,7 @@ func newShimVerifyTestApp(t *testing.T) (*App, *session.Manager, *session.Sessio
 		t.Fatal(err)
 	}
 	cfg := &config.Config{}
+	cfg.Sandbox.Seccomp.Execve.Enabled = execveEnabled
 	cfg.Auth.Type = "api_key"
 	cfg.Auth.APIKey.KeysFile = keysPath
 	cfg.Auth.APIKey.HeaderName = "X-API-Key"
@@ -83,5 +90,33 @@ func TestShimVerifyRejectsUnknownSession(t *testing.T) {
 	app.Router().ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("unknown session status = %d, want %d", rr.Code, http.StatusForbidden)
+	}
+}
+
+func TestShimVerifyRejectsWhenExecveEnforcementDisabled(t *testing.T) {
+	app, _, sess := newShimVerifyTestAppWithExecve(t, false)
+	body := bytes.NewBufferString(`{"token":"` + sess.ShimToken() + `"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/shim-verify", body)
+	rr := httptest.NewRecorder()
+	app.Router().ServeHTTP(rr, req)
+	want := http.StatusForbidden
+	if runtime.GOOS == "windows" {
+		// The Windows driver wrap always reports SafeToBypassShellShim: true.
+		want = http.StatusNoContent
+	}
+	if rr.Code != want {
+		t.Fatalf("status = %d, want %d when bypass is not safe (body=%s)", rr.Code, want, rr.Body.String())
+	}
+}
+
+func TestShimVerifyAcceptsUnderPtraceEvenWhenExecveDisabled(t *testing.T) {
+	app, _, sess := newShimVerifyTestAppWithExecve(t, false)
+	app.ptraceTracer = struct{}{}
+	body := bytes.NewBufferString(`{"token":"` + sess.ShimToken() + `"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/shim-verify", body)
+	rr := httptest.NewRecorder()
+	app.Router().ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d under ptrace enforcement (body=%s)", rr.Code, http.StatusNoContent, rr.Body.String())
 	}
 }

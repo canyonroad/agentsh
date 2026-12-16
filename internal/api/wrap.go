@@ -503,9 +503,17 @@ func (a *App) wrapInitCore(s *session.Session, sessionID string, req types.WrapI
 	_ = a.store.AppendEvent(ctx, ev)
 	a.broker.Publish(ev)
 
+	// Issue the bypass credential only when the wrap response marks the
+	// shortcut safe (execve interception active); otherwise the caller could
+	// hand it to the shim and skip enforcement.
+	shimToken := ""
+	if execveEnabled {
+		shimToken = s.ShimToken()
+	}
+
 	return types.WrapInitResponse{
 		SafeToBypassShellShim: execveEnabled,
-		ShimToken:             s.ShimToken(),
+		ShimToken:             shimToken,
 		WrapperBinary:         wrapperPath,
 		StubBinary:            stubPath,
 		SeccompConfig:         string(cfgJSON),
