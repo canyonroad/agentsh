@@ -3,6 +3,8 @@ package api
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +18,9 @@ var (
 	resolveDomainWithTTL = resolveDomainTTL
 )
 
-// buildAllowedEndpoints converts policy/network rules into ebpf allowlist entries and CIDRs.
-// Best-effort: expands allow network rules into concrete IP/port tuples and prefix matches.
+// buildAllowedEndpoints converts policy/network rules into ebpf allowlist
+// entries and CIDRs, honouring the policy engine's first-match rule order.
+// Best-effort: expands rules into concrete IP/port tuples and prefix matches.
 // Returns: allow entries, allow cidrs, deny entries, deny cidrs, strict flag, hasDomains flag, ttlHint (min TTL observed, 0 if none).
 func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.AllowKey, []ebpf.AllowCIDR, []ebpf.AllowKey, []ebpf.AllowCIDR, bool, bool, time.Duration) {
 	if p == nil {
@@ -33,47 +36,6 @@ func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.Allow
 		hasDomains     = false
 		ttlHint        time.Duration
 	)
-	add := func(ip net.IP, port uint16) {
-		if ip == nil {
-			return
-		}
-		if ip4 := ip.To4(); ip4 != nil {
-			var k ebpf.AllowKey
-			k.Family = 2
-			k.Dport = port
-			copy(k.Addr[:4], ip4)
-			out = append(out, k)
-			return
-		}
-		ip6 := ip.To16()
-		if ip6 == nil {
-			return
-		}
-		var k ebpf.AllowKey
-		k.Family = 10
-		k.Dport = port
-		copy(k.Addr[:], ip6)
-		out = append(out, k)
-	}
-
-	addV4 := func(ip net.IP, port uint16) {
-		var k ebpf.AllowKey
-		k.Family = 2
-		k.Dport = port
-		copy(k.Addr[:4], ip.To4())
-		out = append(out, k)
-	}
-	addV6 := func(ip net.IP, port uint16) {
-		var k ebpf.AllowKey
-		k.Family = 10
-		k.Dport = port
-		copy(k.Addr[:], ip.To16())
-		out = append(out, k)
-	}
-
-	// Always allow loopback; port 0 means any.
-	addV4(net.ParseIP("127.0.0.1"), 0)
-	addV6(net.ParseIP("::1"), 0)
 
 	// Pre-resolve all literal domains in parallel so the loop below hits the cache.
 	rules := p.NetworkRules()
@@ -104,31 +66,44 @@ func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.Allow
 		}
 	}
 
-	// Expand allow network rules.
+	// Compile rules in policy order.
+	var compiled []ebpfNetRule
 	for _, r := range rules {
 		isAllow := strings.EqualFold(r.Decision, string(types.DecisionAllow))
 		isDeny := strings.EqualFold(r.Decision, string(types.DecisionDeny))
 		if !isAllow && !isDeny {
 			continue
 		}
-		ports := r.Ports
-		if len(ports) == 0 {
-			ports = []int{0} // any port
+
+		cr := ebpfNetRule{
+			allow:    isAllow,
+			allPorts: len(r.Ports) == 0,
+			ports:    make(map[uint16]struct{}),
+		}
+		for _, port := range r.Ports {
+			if port == 0 {
+				// Kernel LPM entries use dport 0 for "any port".
+				cr.allPorts = true
+				continue
+			}
+			cr.ports[uint16(port)] = struct{}{}
 		}
 
-		// Domains with wildcards can't be expanded precisely; mark non-strict.
+		var v4Intervals, v6Intervals []ipInterval
+		addPrefix := func(pfx netip.Prefix) {
+			if pfx.Addr().Is4() {
+				v4Intervals = append(v4Intervals, intervalFromPrefix(pfx))
+				return
+			}
+			v6Intervals = append(v6Intervals, intervalFromPrefix(pfx))
+		}
+
 		for _, d := range r.Domains {
 			if strings.ContainsAny(d, "*?[") {
 				if isAllow {
 					canDefaultDeny = false
 				}
 				hasDomains = true
-			}
-		}
-
-		// Literal domains -> resolve best-effort.
-		for _, d := range r.Domains {
-			if strings.ContainsAny(d, "*?[") {
 				continue
 			}
 			hasDomains = true
@@ -136,60 +111,117 @@ func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.Allow
 			if ttlHint == 0 || (ttl > 0 && ttl < ttlHint) {
 				ttlHint = ttl
 			}
-			for _, ip := range ips {
-				for _, port := range ports {
-					if isAllow {
-						add(ip, uint16(port))
-					} else {
-						if ip4 := ip.To4(); ip4 != nil {
-							var k ebpf.AllowKey
-							k.Family = 2
-							k.Dport = uint16(port)
-							copy(k.Addr[:4], ip4)
-							denyOut = append(denyOut, k)
-						} else {
-							var k ebpf.AllowKey
-							k.Family = 10
-							k.Dport = uint16(port)
-							copy(k.Addr[:], ip.To16())
-							denyOut = append(denyOut, k)
-						}
-					}
-				}
-			}
 			if len(ips) == 0 && isAllow {
 				canDefaultDeny = false
 			}
+			for _, ip := range ips {
+				if ip4 := ip.To4(); ip4 != nil {
+					if addr, ok := netip.AddrFromSlice(ip4); ok {
+						addPrefix(netip.PrefixFrom(addr, 32))
+					}
+					continue
+				}
+				if ip16 := ip.To16(); ip16 != nil {
+					if addr, ok := netip.AddrFromSlice(ip16); ok {
+						addPrefix(netip.PrefixFrom(addr, 128))
+					}
+				}
+			}
 		}
 
-		// CIDR entries are represented directly in the eBPF LPM maps.
 		for _, cidr := range r.CIDRs {
 			_, ipnet, err := net.ParseCIDR(cidr)
 			if err != nil || ipnet == nil {
 				continue
 			}
 			ones := ebpf.CIDRPrefixLen(ipnet)
-			for _, port := range ports {
-				var c ebpf.AllowCIDR
-				if ipnet.IP.To4() != nil {
-					c.Family = 2
-					c.PrefixLen = ones
-					copy(c.Addr[:4], ipnet.IP.To4())
-				} else {
-					c.Family = 10
-					c.PrefixLen = ones
-					copy(c.Addr[:], ipnet.IP.To16())
+			if ip4 := ipnet.IP.To4(); ip4 != nil {
+				if addr, ok := netip.AddrFromSlice(ip4); ok {
+					addPrefix(netip.PrefixFrom(addr, int(ones)))
 				}
-				c.Dport = uint16(port)
-				if isAllow {
-					cidrOut = append(cidrOut, c)
-				} else {
-					denyCIDRs = append(denyCIDRs, c)
+				continue
+			}
+			if ip16 := ipnet.IP.To16(); ip16 != nil {
+				if addr, ok := netip.AddrFromSlice(ip16); ok {
+					addPrefix(netip.PrefixFrom(addr, int(ones)))
 				}
 			}
 		}
 
-		// If there were no domains or cidrs, still allow by port-only wildcard (skip; too broad).
+		cr.v4 = normalizeSet(v4Intervals)
+		cr.v6 = normalizeSet(v6Intervals)
+		if len(cr.v4) == 0 && len(cr.v6) == 0 {
+			continue
+		}
+		if cr.allPorts {
+			cr.ports = nil
+		}
+		compiled = append(compiled, cr)
+	}
+
+	// Distinct specific ports mentioned by any compiled rule. Port 0 stands
+	// for the "other ports" atom (any-port entries use dport 0).
+	portSet := make(map[uint16]struct{})
+	for _, r := range compiled {
+		for port := range r.ports {
+			portSet[port] = struct{}{}
+		}
+	}
+	ports := make([]uint16, 0, len(portSet))
+	for port := range portSet {
+		ports = append(ports, port)
+	}
+	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+
+	if canDefaultDeny {
+		// The kernel checks deny maps before allow maps and then default
+		// deny, so the effective decision is allowed = A \ D. For each port
+		// atom compute the first-match allowed address set, emit it as
+		// allow entries, and emit a deny carve-out for addresses that the
+		// any-port allow entry admits at a port where policy denies them.
+		for _, family := range []uint8{2, 10} {
+			byPort := computeAllowedByPort(compiled, family, ports)
+			if allowedAll := byPort[0]; len(allowedAll) > 0 {
+				appendPrefixEntries(family, 0, allowedAll, &out, &cidrOut)
+			}
+			for _, port := range ports {
+				allowed := byPort[port]
+				appendPrefixEntries(family, port, allowed, &out, &cidrOut)
+				deniedCarveout := byPort[0].subtract(allowed)
+				appendPrefixEntries(family, port, deniedCarveout, &denyOut, &denyCIDRs)
+			}
+		}
+	} else {
+		// Wildcard-domain policies cannot be compiled to exact rules; keep
+		// the legacy expansion with default-deny disabled.
+		for _, r := range compiled {
+			rulePorts := []uint16{0}
+			if !r.allPorts {
+				rulePorts = rulePorts[:0]
+				for port := range r.ports {
+					rulePorts = append(rulePorts, port)
+				}
+				sort.Slice(rulePorts, func(i, j int) bool { return rulePorts[i] < rulePorts[j] })
+			}
+			for _, family := range []uint8{2, 10} {
+				var set prefixSet
+				if family == 2 {
+					set = r.v4
+				} else {
+					set = r.v6
+				}
+				if len(set) == 0 {
+					continue
+				}
+				for _, port := range rulePorts {
+					if r.allow {
+						appendPrefixEntries(family, port, set, &out, &cidrOut)
+					} else {
+						appendPrefixEntries(family, port, set, &denyOut, &denyCIDRs)
+					}
+				}
+			}
+		}
 	}
 
 	// Deduplicate entries.
@@ -198,8 +230,103 @@ func buildAllowedEndpoints(p *policy.Engine, maxTTL time.Duration) ([]ebpf.Allow
 	denyOut = dedupAllowKeys(denyOut)
 	denyCIDRs = dedupCIDRs(denyCIDRs)
 
-	// Enable default-deny only if coverage is exact.
-	return out, cidrOut, denyOut, denyCIDRs, canDefaultDeny && (len(out) > 0 || len(cidrOut) > 0), hasDomains, ttlHint
+	// Enable default-deny only if coverage is exact; canDefaultDeny is false
+	// for wildcard or unresolved allow domains.
+	return out, cidrOut, denyOut, denyCIDRs, canDefaultDeny, hasDomains, ttlHint
+}
+
+// ebpfNetRule is one compiled network rule in policy order.
+type ebpfNetRule struct {
+	allow    bool
+	v4, v6   prefixSet
+	allPorts bool
+	ports    map[uint16]struct{} // specific ports; nil when allPorts
+}
+
+func (r ebpfNetRule) familySet(family uint8) prefixSet {
+	if family == 2 {
+		return r.v4
+	}
+	return r.v6
+}
+
+// computeAllowedByPort returns, per port atom (0 = any/other ports, else a
+// specific port), the address set whose first matching rule is allow.
+func computeAllowedByPort(rules []ebpfNetRule, family uint8, ports []uint16) map[uint16]prefixSet {
+	atoms := make([]uint16, 0, len(ports)+1)
+	atoms = append(atoms, 0)
+	atoms = append(atoms, ports...)
+	out := make(map[uint16]prefixSet, len(atoms))
+	for _, atom := range atoms {
+		var covered, allowed prefixSet
+		for _, r := range rules {
+			if atom == 0 {
+				if !r.allPorts {
+					continue
+				}
+			} else if !r.allPorts {
+				if _, ok := r.ports[atom]; !ok {
+					continue
+				}
+			}
+			set := r.familySet(family)
+			if len(set) == 0 {
+				continue
+			}
+			residual := set.subtract(covered)
+			if len(residual) == 0 {
+				continue
+			}
+			if r.allow {
+				allowed = allowed.union(residual)
+			}
+			covered = covered.union(residual)
+		}
+		out[atom] = allowed
+	}
+	return out
+}
+
+// appendPrefixEntries emits a prefix set as entries at the given port: a
+// full-length prefix with a specific port uses the exact hash map, anything
+// else (partial prefix or dport 0 any-port) uses the LPM maps.
+func appendPrefixEntries(family uint8, port uint16, set prefixSet, keysOut *[]ebpf.AllowKey, cidrsOut *[]ebpf.AllowCIDR) {
+	if len(set) == 0 {
+		return
+	}
+	bits := 128
+	if family == 2 {
+		bits = 32
+	}
+	for _, pfx := range set.prefixes(bits) {
+		addr := pfx.Addr()
+		if port != 0 && pfx.Bits() == bits {
+			var k ebpf.AllowKey
+			k.Family = family
+			k.Dport = port
+			if family == 2 {
+				a := addr.As4()
+				copy(k.Addr[:4], a[:])
+			} else {
+				a := addr.As16()
+				copy(k.Addr[:], a[:])
+			}
+			*keysOut = append(*keysOut, k)
+			continue
+		}
+		var c ebpf.AllowCIDR
+		c.Family = family
+		c.PrefixLen = uint32(pfx.Bits())
+		c.Dport = port
+		if family == 2 {
+			a := addr.As4()
+			copy(c.Addr[:4], a[:])
+		} else {
+			a := addr.As16()
+			copy(c.Addr[:], a[:])
+		}
+		*cidrsOut = append(*cidrsOut, c)
+	}
 }
 
 func dedupAllowKeys(in []ebpf.AllowKey) []ebpf.AllowKey {
