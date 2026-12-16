@@ -211,7 +211,7 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 
 	decFrom := n.checkWithExist(ctx, virtFrom, "rename", true)
 	decTo := n.checkWithExist(ctx, virtTo, "rename", false)
-	dec := combinePathDecisionsForRename(decFrom, decTo)
+	dec := combineFileDecisions(decFrom, decTo)
 	dec = n.maybeApprove(ctx, dec, "file", fmt.Sprintf("%s -> %s", virtFrom, virtTo), "rename")
 	if dec.EffectiveDecision == types.DecisionDeny {
 		n.emitFileEvent(ctx, "file_rename", virtFrom, "rename", 0, dec, true, map[string]any{"to_path": virtTo})
@@ -301,40 +301,80 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	virt := n.virtualPath()
-	// Most common for agents: chmod.
-	if in.Valid&fuse.FATTR_MODE != 0 {
-		dec := n.check(ctx, virt, "chmod")
-		dec = n.maybeApprove(ctx, dec, "file", virt, "chmod")
-		extra := map[string]any{"mode": fmt.Sprintf("0%o", in.Mode)}
-		if dec.EffectiveDecision == types.DecisionDeny {
-			n.emitFileEvent(ctx, "file_chmod", virt, "chmod", 0, dec, true, extra)
-			return syscall.EACCES
-		}
-		n.emitFileEvent(ctx, "file_chmod", virt, "chmod", 0, dec, false, extra)
+	checks := setattrChecks(in)
+	if len(checks) == 0 {
 		return n.LoopbackNode.Setattr(ctx, f, in, out)
 	}
 
-	if in.Valid&fuse.FATTR_SIZE != 0 {
-		// Truncate is editing, not deleting -- the inode stays, only the
-		// content shrinks. Don't route it through applyAuditPolicy with a
-		// nil divert: under audit.mode=soft_delete that returns EIO
-		// because there is no handler to divert to, breaking ordinary
-		// writes that pass O_TRUNC (e.g. `python -m venv` over an
-		// existing venv truncates venv/.gitignore, surfacing as
-		// "[Errno 5] Input/output error"). Policy-check as a write
-		// (see checkTruncate) and run; the audit event type stays
-		// file_truncate for visibility.
-		dec := n.checkTruncate(ctx, virt)
-		if dec.EffectiveDecision == types.DecisionDeny {
-			n.emitFileEvent(ctx, "file_truncate", virt, "truncate", 0, dec, true, nil)
-			return syscall.EACCES
+	// Every requested attribute group is checked, not only the first one:
+	// the kernel can send mode, size, owner and timestamps in one Setattr.
+	dec := n.check(ctx, virt, checks[0].policyOp)
+	for _, c := range checks[1:] {
+		dec = combineFileDecisions(dec, n.check(ctx, virt, c.policyOp))
+	}
+	approvedOp := checks[0].evOp
+	if len(checks) > 1 {
+		approvedOp = "setattr"
+	}
+	dec = n.maybeApprove(ctx, dec, "file", virt, approvedOp)
+	if dec.EffectiveDecision == types.DecisionDeny {
+		for _, c := range checks {
+			n.emitFileEvent(ctx, c.evType, virt, c.evOp, c.bytes, dec, true, c.extra)
 		}
-		errno := n.LoopbackNode.Setattr(ctx, f, in, out)
-		n.emitFileEvent(ctx, "file_truncate", virt, "truncate", int64(in.Size), dec, errno != 0, nil)
-		return errno
+		return syscall.EACCES
 	}
 
-	return n.LoopbackNode.Setattr(ctx, f, in, out)
+	// Truncate is editing, not deleting -- the inode stays, only the
+	// content shrinks. Don't route it through applyAuditPolicy with a
+	// nil divert: under audit.mode=soft_delete that returns EIO because
+	// there is no handler to divert to, breaking ordinary writes that
+	// pass O_TRUNC (e.g. `python -m venv` over an existing venv truncates
+	// venv/.gitignore, surfacing as "[Errno 5] Input/output error").
+	errno := n.LoopbackNode.Setattr(ctx, f, in, out)
+	for _, c := range checks {
+		n.emitFileEvent(ctx, c.evType, virt, c.evOp, c.bytes, dec, errno != 0, c.extra)
+	}
+	return errno
+}
+
+// setattrCheck is one policy check for an attribute group a Setattr request
+// asks to change. policyOp is the file_rules operation name, the same one the
+// seccomp/ptrace file monitors use (chmod, chown, write).
+type setattrCheck struct {
+	policyOp string
+	evType   string
+	evOp     string
+	bytes    int64
+	extra    map[string]any
+}
+
+func setattrChecks(in *fuse.SetAttrIn) []setattrCheck {
+	var checks []setattrCheck
+	if in.Valid&fuse.FATTR_MODE != 0 {
+		checks = append(checks, setattrCheck{
+			policyOp: "chmod", evType: "file_chmod", evOp: "chmod",
+			extra: map[string]any{"mode": fmt.Sprintf("0%o", in.Mode)},
+		})
+	}
+	if in.Valid&fuse.FATTR_SIZE != 0 {
+		checks = append(checks, setattrCheck{
+			policyOp: "write", evType: "file_truncate", evOp: "truncate", bytes: int64(in.Size),
+		})
+	}
+	if in.Valid&(fuse.FATTR_UID|fuse.FATTR_GID) != 0 {
+		extra := map[string]any{}
+		if in.Valid&fuse.FATTR_UID != 0 {
+			extra["uid"] = in.Uid
+		}
+		if in.Valid&fuse.FATTR_GID != 0 {
+			extra["gid"] = in.Gid
+		}
+		checks = append(checks, setattrCheck{policyOp: "chown", evType: "file_chown", evOp: "chown", extra: extra})
+	}
+	if in.Valid&(fuse.FATTR_ATIME|fuse.FATTR_ATIME_NOW|fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW|fuse.FATTR_CTIME) != 0 {
+		checks = append(checks, setattrCheck{policyOp: "write", evType: "file_utimens", evOp: "utimens"})
+	}
+	return checks
 }
 
 func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (node *fs.Inode, errno syscall.Errno) {
@@ -348,6 +388,71 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	}
 	n.emitFileEvent(ctx, "symlink_create", virt, "create", 0, dec, false, extra)
 	return n.LoopbackNode.Symlink(ctx, target, name, out)
+}
+
+// Mknod creates device nodes and FIFOs. LoopbackNode would do it with no
+// policy check or audit event.
+func (n *node) Mknod(ctx context.Context, name string, mode, rdev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	virt := n.virtualChildPath(name)
+	dec := n.checkWithExist(ctx, virt, "mknod", false)
+	dec = n.maybeApprove(ctx, dec, "file", virt, "mknod")
+	extra := map[string]any{"mode": fmt.Sprintf("0%o", mode)}
+	if dec.EffectiveDecision == types.DecisionDeny {
+		n.emitFileEvent(ctx, "file_mknod", virt, "mknod", 0, dec, true, extra)
+		return nil, syscall.EACCES
+	}
+	n.emitFileEvent(ctx, "file_mknod", virt, "mknod", 0, dec, false, extra)
+	return n.LoopbackNode.Mknod(ctx, name, mode, rdev, out)
+}
+
+// Link hardlinks target under name. Both operands are policy-checked: without
+// the source check a denied file could be linked to an allowed name and read
+// through the alias. LoopbackNode would link with no policy check at all.
+func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	targetNode, ok := target.(*node)
+	if !ok || targetNode.RootData != n.RootData {
+		// Not an inode of this workspace mount: fail closed.
+		return nil, syscall.EACCES
+	}
+	virtFrom := targetNode.virtualPath()
+	virtTo := n.virtualChildPath(name)
+	dec := combineFileDecisions(n.check(ctx, virtFrom, "link"), n.checkWithExist(ctx, virtTo, "link", false))
+	dec = n.maybeApprove(ctx, dec, "file", fmt.Sprintf("%s -> %s", virtFrom, virtTo), "link")
+	extra := map[string]any{"from_path": virtFrom}
+	if dec.EffectiveDecision == types.DecisionDeny {
+		n.emitFileEvent(ctx, "file_link", virtTo, "link", 0, dec, true, extra)
+		return nil, syscall.EACCES
+	}
+	n.emitFileEvent(ctx, "file_link", virtTo, "link", 0, dec, false, extra)
+	return n.LoopbackNode.Link(ctx, target, name, out)
+}
+
+// Setxattr and Removexattr are policy-checked as "write", the same operation
+// the seccomp/ptrace monitors use for xattr syscalls.
+func (n *node) Setxattr(ctx context.Context, attr string, data []byte, flags uint32) syscall.Errno {
+	virt := n.virtualPath()
+	dec := n.check(ctx, virt, "write")
+	dec = n.maybeApprove(ctx, dec, "file", virt, "setxattr")
+	extra := map[string]any{"attr": attr}
+	if dec.EffectiveDecision == types.DecisionDeny {
+		n.emitFileEvent(ctx, "file_xattr", virt, "setxattr", int64(len(data)), dec, true, extra)
+		return syscall.EACCES
+	}
+	n.emitFileEvent(ctx, "file_xattr", virt, "setxattr", int64(len(data)), dec, false, extra)
+	return n.LoopbackNode.Setxattr(ctx, attr, data, flags)
+}
+
+func (n *node) Removexattr(ctx context.Context, attr string) syscall.Errno {
+	virt := n.virtualPath()
+	dec := n.check(ctx, virt, "write")
+	dec = n.maybeApprove(ctx, dec, "file", virt, "removexattr")
+	extra := map[string]any{"attr": attr}
+	if dec.EffectiveDecision == types.DecisionDeny {
+		n.emitFileEvent(ctx, "file_xattr", virt, "removexattr", 0, dec, true, extra)
+		return syscall.EACCES
+	}
+	n.emitFileEvent(ctx, "file_xattr", virt, "removexattr", 0, dec, false, extra)
+	return n.LoopbackNode.Removexattr(ctx, attr)
 }
 
 func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
@@ -468,10 +573,10 @@ func (n *node) check(ctx context.Context, virtPath string, op string) policy.Dec
 // mirrors the older platform FUSE implementation, which already treats
 // truncate as FileOpWrite.
 //
-// Both Setattr(FATTR_SIZE) and Open(O_TRUNC) route through here so the
-// soft_delete EIO bug -- a nil divert handed to applyAuditPolicy, which
-// returns EIO under audit.mode=soft_delete -- cannot recur on either
-// truncate path. Callers emit the file_truncate audit event themselves.
+// Open(O_TRUNC) routes through here; Setattr(FATTR_SIZE) evaluates the same
+// "write" operation in setattrChecks. Neither goes through applyAuditPolicy,
+// whose nil divert returns EIO under audit.mode=soft_delete (the soft_delete
+// EIO bug on truncate paths). Callers emit the file_truncate event themselves.
 func (n *node) checkTruncate(ctx context.Context, virtPath string) policy.Decision {
 	dec := n.check(ctx, virtPath, "write")
 	return n.maybeApprove(ctx, dec, "file", virtPath, "write")
@@ -557,7 +662,10 @@ func (n *node) checkWithExist(_ context.Context, virtPath string, op string, mus
 	return n.hooks.Policy.CheckFile(policyPath, op)
 }
 
-func combinePathDecisionsForRename(a, b policy.Decision) policy.Decision {
+// combineFileDecisions merges decisions from several policy checks of the same
+// operation (two paths, or several Setattr attributes): deny wins, an approve
+// needs one prompt, and otherwise allow.
+func combineFileDecisions(a, b policy.Decision) policy.Decision {
 	if a.EffectiveDecision == types.DecisionDeny {
 		return a
 	}
