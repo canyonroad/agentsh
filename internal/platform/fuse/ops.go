@@ -76,10 +76,94 @@ func (f *fuseFS) escapesRealRootEntry(path string) bool {
 // checkPolicy returns the decision plus the approval id when an "approve"
 // decision had to be resolved, so the caller can attach it to its event.
 func (f *fuseFS) checkPolicy(fusePath string, operation platform.FileOperation) (platform.Decision, string) {
+	return f.checkPolicyAtReal(fusePath, f.realPath(fusePath), operation)
+}
+
+// checkPolicyAtReal evaluates policy against an explicit real path while
+// keeping fusePath for approvals and events (used when a symlink target is
+// the policy subject instead of the lexical fuse path).
+func (f *fuseFS) checkPolicyAtReal(fusePath, realPath string, operation platform.FileOperation) (platform.Decision, string) {
 	if f.cfg.PolicyEngine == nil {
 		return platform.DecisionAllow, ""
 	}
-	return f.applyApproval(fusePath, operation, f.cfg.PolicyEngine.CheckFile(f.realPath(fusePath), operation))
+	return f.applyApproval(fusePath, operation, f.cfg.PolicyEngine.CheckFile(realPath, operation))
+}
+
+// resolveOpenPolicyPath returns the backing path policy should judge for a
+// target-following open/create. Parent symlinks and the leaf symlink are
+// resolved the way the kernel will resolve them, including a dangling leaf
+// symlink's target (where O_CREAT creates the file). In-root targets keep the
+// configured source-root prefix so rules compiled with ${PROJECT_ROOT} match;
+// an escaped target is returned as the resolved outside path so evaluate mode
+// applies normal file_rules to it. When resolution fails (missing parent,
+// symlink loop, permission) the lexical path is kept and the kernel reports
+// its normal error.
+func (f *fuseFS) resolveOpenPolicyPath(path string) string {
+	candidate := f.realPath(path)
+	root, err := filepath.EvalSymlinks(filepath.Clean(f.realRoot))
+	if err != nil {
+		return candidate
+	}
+	resolved, ok := resolveFollowingSymlinks(candidate)
+	if !ok {
+		return candidate
+	}
+	if pathutil.IsRealPathUnder(resolved, root) {
+		rel, err := filepath.Rel(root, resolved)
+		if err == nil {
+			if rel == "." {
+				return f.realRoot
+			}
+			return filepath.Join(f.realRoot, rel)
+		}
+	}
+	return resolved
+}
+
+// resolveFollowingSymlinks resolves parent symlinks and follows leaf symlinks
+// to the final target, allowing a missing final component (a dangling leaf
+// symlink's target is where O_CREAT creates the file).
+func resolveFollowingSymlinks(candidate string) (string, bool) {
+	const maxSymlinkFollows = 40
+	parent, leaf := filepath.Split(filepath.Clean(candidate))
+	if leaf == "" {
+		return "", false
+	}
+	resolvedParent, err := filepath.EvalSymlinks(filepath.Clean(parent))
+	if err != nil {
+		return "", false
+	}
+	cur := filepath.Join(resolvedParent, leaf)
+	for i := 0; i < maxSymlinkFollows; i++ {
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return cur, true
+			}
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return cur, true
+		}
+		target, err := os.Readlink(cur)
+		if err != nil {
+			return "", false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(cur), target)
+		}
+		target = filepath.Clean(target)
+		tparent, tleaf := filepath.Split(target)
+		if tleaf == "" {
+			return "", false
+		}
+		resolvedTParent, err := filepath.EvalSymlinks(filepath.Clean(tparent))
+		if err != nil {
+			return "", false
+		}
+		cur = filepath.Join(resolvedTParent, tleaf)
+	}
+	return "", false // symlink loop
 }
 
 // applyApproval resolves an "approve" decision (already-made policy decision in),
@@ -256,7 +340,8 @@ func (f *fuseFS) Open(path string, flags int) (int, uint64) {
 		return -fuse.EACCES, 0
 	}
 
-	decision, approvalID := f.checkPolicy(path, operation)
+	policyPath := f.resolveOpenPolicyPath(path)
+	decision, approvalID := f.checkPolicyAtReal(path, policyPath, operation)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_open", virtPath, operation, decision, true, approvalID)
 		return -fuse.EACCES, 0
@@ -271,11 +356,12 @@ func (f *fuseFS) Open(path string, flags int) (int, uint64) {
 
 	fh := f.allocHandle()
 	f.openFiles.Store(fh, &openFile{
-		realPath: realPath,
-		virtPath: virtPath,
-		fusePath: path,
-		flags:    flags,
-		file:     file,
+		realPath:   realPath,
+		virtPath:   virtPath,
+		fusePath:   path,
+		policyPath: policyPath,
+		flags:      flags,
+		file:       file,
 	})
 
 	return 0, fh
@@ -288,7 +374,8 @@ func (f *fuseFS) Create(path string, flags int, mode uint32) (int, uint64) {
 		return -fuse.EACCES, 0
 	}
 
-	decision, approvalID := f.checkPolicy(path, platform.FileOpCreate)
+	policyPath := f.resolveOpenPolicyPath(path)
+	decision, approvalID := f.checkPolicyAtReal(path, policyPath, platform.FileOpCreate)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_create", virtPath, platform.FileOpCreate, decision, true, approvalID)
 		return -fuse.EACCES, 0
@@ -303,11 +390,12 @@ func (f *fuseFS) Create(path string, flags int, mode uint32) (int, uint64) {
 
 	fh := f.allocHandle()
 	f.openFiles.Store(fh, &openFile{
-		realPath: realPath,
-		virtPath: virtPath,
-		fusePath: path,
-		flags:    flags,
-		file:     file,
+		realPath:   realPath,
+		virtPath:   virtPath,
+		fusePath:   path,
+		policyPath: policyPath,
+		flags:      flags,
+		file:       file,
 	})
 
 	return 0, fh
@@ -334,7 +422,11 @@ func (f *fuseFS) Write(path string, buff []byte, ofst int64, fh uint64) int {
 	}
 	openFile := of.(*openFile)
 
-	decision, approvalID := f.checkPolicy(openFile.fusePath, platform.FileOpWrite)
+	policyPath := openFile.policyPath
+	if policyPath == "" {
+		policyPath = f.realPath(openFile.fusePath)
+	}
+	decision, approvalID := f.checkPolicyAtReal(openFile.fusePath, policyPath, platform.FileOpWrite)
 	if decision == platform.DecisionDeny {
 		f.emitEvent("file_write", openFile.virtPath, platform.FileOpWrite, decision, true, approvalID)
 		return -fuse.EACCES
