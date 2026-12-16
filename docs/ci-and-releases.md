@@ -52,3 +52,24 @@ Open decisions before implementing packages:
 - Shim activation:
   - do *not* auto-replace `/bin/sh` in packages; provide `agentsh shim install-shell --root /` with explicit `--i-understand-this-modifies-the-host`
   - for non-interactive enforcement (e.g., sandbox platforms), add `--force` which writes `/etc/agentsh/shim.conf` with `force=true`
+
+## Verifying release assets
+
+Each release publishes `checksums.txt` plus a keyless cosign signature bundle
+(`checksums.txt.bundle`) and GitHub build-provenance attestations for the
+release artifacts.
+
+```bash
+# Verify the checksum signature (Fulcio/Rekor keyless, GitHub Actions OIDC)
+cosign verify-blob \
+  --bundle checksums.txt.bundle \
+  --certificate-identity-regexp '^https://github.com/canyonroad/agentsh/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  checksums.txt
+
+# Verify checksums
+sha256sum -c checksums.txt
+
+# Verify build provenance for an individual artifact
+gh attestation verify agentsh_<version>_linux_amd64.deb --repo canyonroad/agentsh
+```
