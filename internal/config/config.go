@@ -575,9 +575,10 @@ type SandboxSeccompFileMonitorConfig struct {
 	WriteOnlyOpens     *bool `yaml:"write_only_opens"`
 	OpenatEmulation    *bool `yaml:"openat_emulation"`
 	BlockIOUring       *bool `yaml:"block_io_uring"`
-	// AllowRacyMutations restores the legacy CONTINUE behavior for mutations
-	// that cannot be bound to the path seccomp checked. The default (false)
-	// fails those mutations closed when enforcement is active.
+	// AllowRacyMutations restores legacy CONTINUE behavior for mutations
+	// whose operands cannot be pinned (paths, fd numbers, AT_EMPTY_PATH,
+	// and openat2). The default (false) fails them closed when enforcement
+	// is active outside FUSE-managed paths.
 	AllowRacyMutations *bool `yaml:"allow_racy_mutations"`
 }
 
