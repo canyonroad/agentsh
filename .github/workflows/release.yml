@@ -450,13 +450,7 @@ jobs:
       - name: Attest release artifact provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: |
-            assets/checksums.txt
-            assets/*.tar.gz
-            assets/*.deb
-            assets/*.rpm
-            assets/*.apk
-            assets/*.dmg
+          subject-path: assets/*
 
       - name: Upload checksums and signature bundle
         env:
