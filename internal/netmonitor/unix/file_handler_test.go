@@ -782,9 +782,11 @@ func TestFileHandler_StrictMutations(t *testing.T) {
 	if res, _ := h.Handle(readOpen); res.Action != ActionContinue {
 		t.Fatalf("read-only open action = %q, want continue", res.Action)
 	}
-	fdBound := FileRequest{PID: 1, Syscall: int32(unix.SYS_FTRUNCATE), Path: "/tmp/x", Operation: "write", RaceFree: true}
-	if res, _ := h.Handle(fdBound); res.Action != ActionContinue {
-		t.Fatalf("fd-bound mutation action = %q, want continue", res.Action)
+	// Numeric fds are not pinned by seccomp notify (the kernel looks the fd up
+	// after CONTINUE), so fd-bound mutations fail closed too (#498).
+	fdOnly := FileRequest{PID: 1, Syscall: int32(unix.SYS_FTRUNCATE), Path: "/tmp/x", Operation: "write"}
+	if res, _ := h.Handle(fdOnly); res.Action != ActionDeny {
+		t.Fatalf("fd-bound mutation action = %q, want deny", res.Action)
 	}
 }
 
