@@ -332,3 +332,25 @@ func TestCheckSysExtLiveness_DecisionTable(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckSysExtLiveness_WaitingForApproval(t *testing.T) {
+	restore := runLivenessCommand
+	defer func() { runLivenessCommand = restore }()
+	runLivenessCommand = func(name string, args ...string) (string, error) {
+		if name == "systemextensionsctl" {
+			return sysextListWaiting, nil
+		}
+		t.Fatalf("launchctl must not be probed for an extension waiting for approval")
+		return "", nil
+	}
+	liveness := CheckSysExtLiveness()
+	if liveness.Activated || liveness.Running || liveness.ProbeFailed {
+		t.Fatalf("waiting-for-approval liveness = %+v, want Activated/Running/ProbeFailed false", liveness)
+	}
+	if !liveness.AwaitingApproval {
+		t.Fatal("AwaitingApproval = false, want true for [activated waiting for user]")
+	}
+	if !strings.Contains(liveness.Detail, "waiting for user") {
+		t.Fatalf("Detail = %q, want waiting-for-user wording", liveness.Detail)
+	}
+}

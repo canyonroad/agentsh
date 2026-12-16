@@ -22,12 +22,13 @@ const (
 // proof (state = running); every probe failure fails closed (issue #441 —
 // an activated-but-AMFI-blocked extension must not report as healthy).
 type SysExtLiveness struct {
-	Activated   bool   // systemextensionsctl row for our bundle ID says "activated enabled"
-	Running     bool   // launchctl service state is "running"
-	ProbeFailed bool   // a probe command failed or its output was unparseable (Running stays false)
-	State       string // raw launchd state ("running", "spawn scheduled", ...); "" if unknown
-	LastExit    string // "exit code 1", "OS_REASON_EXEC ...", ...; "" if none
-	Detail      string // human-readable one-liner; tips.go matches substrings of this
+	Activated        bool   // systemextensionsctl row for our bundle ID says "activated enabled"
+	AwaitingApproval bool   // systemextensionsctl row says "activated waiting for user"
+	Running          bool   // launchctl service state is "running"
+	ProbeFailed      bool   // a probe command failed or its output was unparseable (Running stays false)
+	State            string // raw launchd state ("running", "spawn scheduled", ...); "" if unknown
+	LastExit         string // "exit code 1", "OS_REASON_EXEC ...", ...; "" if none
+	Detail           string // human-readable one-liner; tips.go matches substrings of this
 }
 
 // runLivenessCommand executes a probe command with a timeout. Package-level
@@ -64,6 +65,23 @@ var runLivenessCommand = func(name string, args ...string) (string, error) {
 // past rows that yield no team ID so a transient extra row cannot mask a
 // healthy one. A "*" in the preceding field is the `active` column marker of
 // a blank team-ID row, not a team ID.
+// parseSysExtAwaiting reports whether the agentsh extension has an
+// "activated waiting for user" row (installed, awaiting approval in System
+// Settings). That state is not activated yet, so Activated stays false.
+func parseSysExtAwaiting(output string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.Contains(line, "waiting for user") {
+			continue
+		}
+		for _, f := range strings.Fields(line) {
+			if f == sysExtBundleID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func parseSysExtList(output string) (activated bool, teamID string) {
 	for _, line := range strings.Split(output, "\n") {
 		if !strings.Contains(line, "activated enabled") {
@@ -137,6 +155,12 @@ func CheckSysExtLiveness() SysExtLiveness {
 	}
 	activated, teamID := parseSysExtList(out)
 	if !activated {
+		if parseSysExtAwaiting(out) {
+			return SysExtLiveness{
+				AwaitingApproval: true,
+				Detail:           "waiting for user approval in System Settings",
+			}
+		}
 		return SysExtLiveness{Detail: "not activated"}
 	}
 

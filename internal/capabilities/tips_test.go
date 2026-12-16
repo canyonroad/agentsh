@@ -321,6 +321,12 @@ func TestLookupTip_ESFReasonSensitive(t *testing.T) {
 	assert.NotNil(t, noisy)
 	assert.Contains(t, noisy.Impact, "unverifiable")
 
+	// Waiting for user approval: distinct tip, not the install fallback.
+	waiting := lookupTip("esf", "waiting for user approval in System Settings")
+	assert.NotNil(t, waiting)
+	assert.Contains(t, waiting.Action, "Approve the AgentSH system extension")
+	assert.NotContains(t, waiting.Action, "Install the agentsh macOS app bundle")
+
 	// Not installed at all: fallback install tip unchanged.
 	fallback := lookupTip("esf", "not activated")
 	assert.NotNil(t, fallback)
