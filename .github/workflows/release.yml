@@ -97,6 +97,16 @@ jobs:
       - name: Smoke
         run: make smoke
 
+      # A workflow_dispatch re-release for an existing tag hits 422
+      # already_exists from GoReleaser unless the previous release (and its
+      # assets) is removed first. The git tag itself is kept.
+      - name: Delete existing release before re-release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete "$RELEASE_TAG" --repo "${{ github.repository }}" --yes --cleanup-tag=false || true
+
       - name: Pin GoReleaser tag selection to release ref
         run: |
           current_tag="${{ env.RELEASE_TAG }}"
