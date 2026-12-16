@@ -750,6 +750,7 @@ Ready-to-use snippets for configuring AI coding assistants to use agentsh:
 ## References
 
 * **MCP Protection Demo:** [`agentsh-mcp-protection-demo`](https://github.com/canyonroad/agentsh-mcp-protection-demo) - live demo of cross-server exfiltration detection, rug pull blocking, and policy generation
+* **Getting started (config vs policies):** [`docs/getting-started.md`](docs/getting-started.md) - what goes in the config file vs a policy file, where built-in policies live, how to use your own policy from a project directory, and where the YAML schema is
 * **Security & threat model:** [`SECURITY.md`](SECURITY.md) - what agentsh protects against, known limitations, operator checklist
 * **External KMS:** [`SECURITY.md#external-kms-integration`](SECURITY.md#external-kms-integration) - AWS KMS, Azure Key Vault, HashiCorp Vault, GCP Cloud KMS for audit integrity keys
 * Config template: [`configs/server-config.yaml`](configs/server-config.yaml)
