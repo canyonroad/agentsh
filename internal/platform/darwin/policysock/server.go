@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 // PolicyHandler handles policy queries from the policy socket bridge.
@@ -100,19 +101,21 @@ type PNACLEventRequest struct {
 
 // Server listens on a Unix socket for policy queries.
 type Server struct {
-	sockPath           string
-	handler            PolicyHandler
-	pnaclHandler       PNACLHandler
-	execHandler        ExecHandler
-	sessionRegistrar   SessionRegistrar
-	eventHandler       EventHandler
-	snapshotBuilder    SnapshotBuilder
-	teamID             string
-	listener           net.Listener
-	mu                 sync.Mutex
-	wg                 sync.WaitGroup
-	ready              chan struct{} // closed when server startup completes (check startErr)
-	startErr           error        // non-nil if Run failed during startup
+	sockPath         string
+	handler          PolicyHandler
+	pnaclHandler     PNACLHandler
+	execHandler      ExecHandler
+	sessionRegistrar SessionRegistrar
+	eventHandler     EventHandler
+	snapshotBuilder  SnapshotBuilder
+	teamID           string
+	listener         net.Listener
+	mu               sync.Mutex
+	wg               sync.WaitGroup
+	ready            chan struct{} // closed when server startup completes (check startErr)
+	startErr         error         // non-nil if Run failed during startup
+	accepted         atomic.Int64  // validated client connections accepted
+	active           atomic.Int64  // currently open client connections
 }
 
 // NewServer creates a new policy socket server.
@@ -256,6 +259,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}
 
+		s.accepted.Add(1)
 		s.wg.Add(1)
 		go s.handleConn(conn)
 	}
@@ -271,8 +275,18 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// AcceptedConnections returns the number of validated system-extension
+// client connections accepted since startup (0 means the extension has never
+// completed a handshake).
+func (s *Server) AcceptedConnections() int64 { return s.accepted.Load() }
+
+// ActiveConnections returns the number of currently open client connections.
+func (s *Server) ActiveConnections() int64 { return s.active.Load() }
+
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.wg.Done()
+	s.active.Add(1)
+	defer s.active.Add(-1)
 	defer conn.Close()
 
 	decoder := json.NewDecoder(conn)

@@ -128,6 +128,10 @@ type App struct {
 
 	// torPolicy is the Phase 2 tor gateway policy; nil when tor is disabled.
 	torPolicy *tor.Policy
+
+	// policySockStats returns macOS policy-socket connection state for the
+	// /debug/policysock endpoint; nil when no policy socket is configured.
+	policySockStats func() map[string]any
 }
 
 func NewApp(cfg *config.Config, sessions *session.Manager, store *composite.Store, engine *policy.Engine, broker *events.Broker, apiKeyAuth *auth.APIKeyAuth, oidcAuth *auth.OIDCAuth, approvalsMgr *approvals.Manager, metricsCollector *metrics.Collector, policyLoader PolicyLoader, cgroupMgr *limits.CgroupManager, torPolicy *tor.Policy) *App {
@@ -218,6 +222,12 @@ func NewApp(cfg *config.Config, sessions *session.Manager, store *composite.Stor
 	return app
 }
 
+// SetPolicySocketStats installs the callback served by /debug/policysock.
+// Called on darwin once the policy socket server is running.
+func (a *App) SetPolicySocketStats(fn func() map[string]any) {
+	a.policySockStats = fn
+}
+
 // SetPlatformForTest replaces the platform implementation. Test-only.
 func (a *App) SetPlatformForTest(p platform.Platform) {
 	a.platform = p
@@ -291,6 +301,14 @@ func (a *App) Router() http.Handler {
 			a.metrics.Handler(metrics.HandlerOptions{SessionCount: a.sessions.Count}).ServeHTTP(w, r)
 		})
 	}
+	// Policy socket status (macOS system extension connectivity; read-only).
+	r.Get("/debug/policysock", func(w http.ResponseWriter, r *http.Request) {
+		stats := map[string]any{"configured": false}
+		if a.policySockStats != nil {
+			stats = a.policySockStats()
+		}
+		writeJSON(w, http.StatusOK, stats)
+	})
 	// Lightweight EBPF debug endpoint (read-only) for map overrides and DNS cache size.
 	r.Get("/debug/ebpf", func(w http.ResponseWriter, r *http.Request) {
 		ov := ebpftrace.GetMapOverrides()

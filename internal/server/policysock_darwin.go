@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"time"
 
 	"github.com/agentsh/agentsh/internal/config"
 	"github.com/agentsh/agentsh/internal/platform/darwin/policysock"
@@ -76,4 +78,46 @@ func (s *Server) startPolicySocket(cfg *config.Config, engine *policy.Engine) {
 	}
 
 	slog.Info("policy socket server started", "path", sockPath)
+
+	// Track whether the system extension ever connects so the server can warn
+	// when "esf mode" is configured but enforcement is not wired end to end
+	// (e.g. a crash-looping extension that never completes the handshake).
+	var connectWarned atomic.Bool
+	if s.app != nil {
+		s.app.SetPolicySocketStats(func() map[string]any {
+			accepted := psrv.AcceptedConnections()
+			return map[string]any{
+				"configured":           true,
+				"path":                 sockPath,
+				"accepted_connections": accepted,
+				"active_connections":   psrv.ActiveConnections(),
+				"extension_connected":  accepted > 0,
+				"connect_warning":      connectWarned.Load(),
+			}
+		})
+	}
+	go esfConnectWatchdog(ctx, sockPath, psrv.AcceptedConnections, &connectWarned, esfConnectGrace)
+}
+
+// esfConnectGrace is the startup window before warning that the system
+// extension never connected to the policy socket.
+var esfConnectGrace = 30 * time.Second
+
+// esfConnectWatchdog logs a prominent warning when no validated system
+// extension connection has arrived within grace. warned is set so the
+// /debug/policysock status surface reports the unconnected state.
+func esfConnectWatchdog(ctx context.Context, sockPath string, accepted func() int64, warned *atomic.Bool, grace time.Duration) {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	if accepted() > 0 {
+		return
+	}
+	warned.Store(true)
+	slog.Warn("esf mode active but the system extension has not connected to the policy socket",
+		"path", sockPath, "grace", grace)
 }
