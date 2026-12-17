@@ -116,14 +116,16 @@ main() {
       ;;
 
     rpm)
-      # GoReleaser nfpms rpm default: agentsh-<version>-1.<arch>.rpm
-      rpmarch=$([ "$arch" = "amd64" ] && echo x86_64 || echo aarch64)
-      fname="agentsh-${ver}-1.${rpmarch}.rpm"
+      # GoReleaser nfpms asset name: agentsh_<version>_linux_<arch>.rpm
+      fname="agentsh_${ver}_linux_${arch}.rpm"
       url="${base}/${fname}"
       tmp="/tmp/agentsh.rpm"
       echo "install-agentsh: using rpm (${url})"
       run curl -fsSL "$url" -o "$tmp" || exit 2
-      run rpm -Uvh --replacepkgs "$tmp" || exit 3
+      # Release RPMs are not GPG-signed; Fedora's default rpm pkgverify_level
+      # rejects unsigned packages, so install with --nosignature (release
+      # integrity is verified via the signed checksums.txt bundle).
+      run rpm -Uvh --replacepkgs --nosignature "$tmp" || exit 3
       ;;
 
     apk)

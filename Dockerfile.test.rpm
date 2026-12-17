@@ -27,7 +27,7 @@ RUN set -eux; \
   url="https://github.com/${AGENTSH_REPO}/releases/download/${AGENTSH_TAG}/${rpm}"; \
   echo "Downloading: ${url}"; \
   curl -fsSL -L "${url}" -o /tmp/agentsh.rpm; \
-  rpm -i /tmp/agentsh.rpm; \
+  rpm -i --nosignature /tmp/agentsh.rpm; \
   rm -f /tmp/agentsh.rpm; \
   agentsh --version
 
