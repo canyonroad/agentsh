@@ -19,7 +19,7 @@ echo "$out" | grep -q "dpkg.*agentsh_.*_linux_amd64.deb" || {
 
 # Test 2: detects rpm
 out=$(AGENTSH_DRY_RUN=1 AGENTSH_FORCE_DETECT=rpm AGENTSH_ARCH=amd64 "$script" 2>&1 || true)
-echo "$out" | grep -q "rpm.*agentsh-.*\.x86_64\.rpm" || {
+echo "$out" | grep -q "rpm.*agentsh_.*_linux_amd64\.rpm" || {
   echo "FAIL: rpm branch missing or wrong URL"
   echo "----- output -----"
   echo "$out"
